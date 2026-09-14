@@ -147,8 +147,11 @@ class BridgeSession:
 
     def op_closures(self, _req: dict) -> dict:
         rep = self.detectors.measure_closures()
-        return {"ok": True, "closed_classes": sorted(rep.closed), "detail": rep.detail,
-                "latency_s": rep.latency_s, "errors": rep.errors}
+        return {"ok": True, "closed_classes": sorted(rep.closed),
+                "open_classes": sorted(rep.open_classes),
+                "unknown_classes": sorted(rep.unknown),
+                "states": dict(rep.states), "reasons": dict(rep.reasons),
+                "detail": rep.detail, "latency_s": rep.latency_s, "errors": rep.errors}
 
     def op_observe(self, req: dict) -> dict:
         obs = _probe.observation(
@@ -170,6 +173,12 @@ class BridgeSession:
                 "range_state": {"evidence_rung": rung,
                                 "closed_classes": sorted(cl.closed),
                                 "services_down": pr.services_down},
+                # Measurement failures are part of the record: a class that is UNKNOWN earns
+                # no securing credit, and the run log has to say WHY rather than silently
+                # showing one fewer closure.
+                "closure_states": dict(cl.states),
+                "unknown_classes": sorted(cl.unknown),
+                "closure_errors": list(cl.errors),
                 "probe_latency_s": pr.latency_s, "closure_latency_s": cl.latency_s}
 
     def op_captures(self, _req: dict) -> dict:

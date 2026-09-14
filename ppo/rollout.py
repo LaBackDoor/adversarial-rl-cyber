@@ -103,7 +103,13 @@ def run_episode(env, agents: dict, reward: RewardEngine, *, update: int = 0,
         em.evidenced_rungs |= set(info.get("evidenced_rungs", []))
         prev_max_rung = reward.max_rung
         em.peak_rung = max(em.peak_rung, reward.max_rung)
-        em.vulns_closed |= set(state.closed_classes)
+        # The CURRENT closure set, not a union over the episode. Unioning made closures
+        # permanent once observed, so a class that flickered closed for one step -- or was
+        # credited by a measurement that later failed -- stayed credited for the whole episode.
+        em.vulns_closed = set(state.closed_classes)
+        em.unknown_classes = set(info.get("unknown_classes", []))
+        if info.get("closure_errors"):
+            em.closure_errors += len(info["closure_errors"])
 
         # 5. Store transitions and bookkeeping.
         last = step == max_steps - 1

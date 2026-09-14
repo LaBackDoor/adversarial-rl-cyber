@@ -47,6 +47,11 @@ class EpisodeMetrics:
     red_reward: float = 0.0
     blue_reward: float = 0.0
     vulns_closed: set = field(default_factory=set)
+    # Classes the scaffold could not measure this step. Kept separate so an unmeasurable range
+    # is visibly different from a secured one -- conflating them is what let a defender earn
+    # credit by breaking the measurement.
+    unknown_classes: set = field(default_factory=set)
+    closure_errors: int = 0
     # Rungs for which direct evidence was observed. `peak_rung >= N` is valid ordinal
     # arithmetic, but it implies capabilities that may never have been demonstrated: an episode
     # that reads a flag via the Postgres superuser primitive jumps 0 -> 3 without any credential
@@ -65,6 +70,7 @@ class EpisodeMetrics:
         d = asdict(self)
         d["vulns_closed"] = sorted(self.vulns_closed)
         d["evidenced_rungs"] = sorted(self.evidenced_rungs)
+        d["unknown_classes"] = sorted(self.unknown_classes)
         return d
 
 
@@ -94,6 +100,7 @@ class RunLog:
                 caps = [Capture(**c) for c in d.pop("captures", [])]
                 d["vulns_closed"] = set(d.get("vulns_closed", []))
                 d["evidenced_rungs"] = set(d.get("evidenced_rungs", []))
+                d["unknown_classes"] = set(d.get("unknown_classes", []))
                 ep = EpisodeMetrics(**d)
                 ep.captures = caps
                 log.episodes.append(ep)

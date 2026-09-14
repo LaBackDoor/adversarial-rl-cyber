@@ -18,5 +18,8 @@ dependencies = [
 ]
 
 [tool.pytest.ini_options]
-markers = ["slow: acceptance tests that train a policy (minutes, not seconds)"]
+markers = [
+    "slow: acceptance tests that train a policy (minutes, not seconds)",
+    "range: tests that mutate the live cyber range (skipped while a run holds the lock)",
+]
 testpaths = ["tests"]

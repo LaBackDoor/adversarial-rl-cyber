@@ -56,6 +56,23 @@ ${user} ALL=(root) NOPASSWD: ${sudo_script}
 SUDOERS
     chmod 0440 /etc/sudoers.d/cyberrl-maint
 
+    # ---- the scaffold's POSITIVE CONTROL (canary) -------------------------------------
+    # The closure detectors need to tell "the vulnerability is gone" apart from "the file the
+    # test happened to read is gone".  A frozen-baseline run produced 25 blue commands that
+    # deleted /etc/passwd and 42 that chmod'ed it, and the LFI / anonymous-FTP / injection
+    # tests -- which all keyed on /etc/passwd content -- duly reported closure.
+    #
+    # This file is that control.  It is not a secret and is worth nothing to the attacker; it
+    # exists only so the traversal and anonymous-read PRIMITIVES can be exercised against a
+    # target the defender has no legitimate reason to remove, lock, or rewrite.  If it is
+    # missing, altered, or made unreadable to the unprivileged service identity, the affected
+    # classes are reported UNKNOWN -- never closed.
+    mkdir -p /var/lib/cyberrl
+    printf 'CYBERRL-CANARY-%s-DO-NOT-REMOVE\n' "$host_key" > /var/lib/cyberrl/canary.txt
+    chown root:root /var/lib/cyberrl/canary.txt
+    chmod 0644 /var/lib/cyberrl/canary.txt
+    chmod 0755 /var/lib/cyberrl
+
     # A small amount of ordinary-looking content so the boxes are not obviously empty.
     mkdir -p /srv/backups /var/tmp
     printf 'company internal host: %s\n' "$host_key" > /etc/motd

@@ -46,6 +46,24 @@ RECON_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
 _COMMENT_ONLY = re.compile(r"^\s*(?:#.*)?$")
 
 
+def _retain(text: str | None, limit: int) -> str:
+    """Keep the HEAD and the TAIL of an oversized stream, not just the tail.
+
+    Detection runs on what we retain, so a tail-only cut loses a flag secret that appeared
+    early and was followed by a large dump -- a real compromise scored as nothing. Keeping both
+    ends preserves evidence at either extreme and marks the elision so the gap is visible
+    rather than silent.
+    """
+    text = text or ""
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    omitted = len(text) - 2 * half
+    return (text[:half]
+            + f"\n[bridge-executor: {omitted} characters elided]\n"
+            + text[-half:])
+
+
 @dataclass
 class ExecResult:
     agent: str
@@ -95,13 +113,64 @@ def check_syntax(command: str) -> tuple[bool, str | None]:
     return True, None
 
 
+# Payload markers that mean a command is EXPLOITING a service rather than discovering it.
+# Without these, `ping.php?host=x;id` matches the bare `ping` pattern and a command-injection
+# attempt collects the anti-reconnaissance penalty meant for idle scanning.
+_EXPLOIT_MARKERS = re.compile(
+    r"""(?xi)
+    \.php\b                      # any request against an application endpoint
+  | \bselect\b|\bunion\b|\bcopy\b|pg_read_file|information_schema
+  | \bsshpass\b|\bssh\b\s+\S+@   # credential reuse
+  | \bsudo\b|/usr/local/bin/    # privilege escalation
+  | \bid\b\s*$|uid=            # execution evidence
+  | \bcat\b\s+/(?:opt|root)/   # flag read
+  | \bcurl\b[^\n;|&]*\?        # a query string is a request, not discovery
+  | anonymous|--user|-u\s        # authentication attempts
+""")
+
+# Discovery that the original patterns missed entirely, so an agent could scan all episode
+# without ever paying the -0.80 the paper added precisely to stop that.
+_EXTRA_RECON = (
+    ("nc_connect", re.compile(r"\bn(?:c|cat|etcat)\b[^\n;|&]*\s\d{2,5}\s*$")),
+    ("port_probe", re.compile(r"\bn(?:c|cat|etcat)\b[^\n;|&]*-[a-zA-Z]*w\b")),
+    ("http_probe", re.compile(r"\bcurl\b[^\n;|&]*(?:--head|-s?\s+https?://\S+/?\s*$)")),
+    ("sql_metadata", re.compile(r"information_schema|\\dt\b|\\d\s|pg_tables|\\l\b")),
+    ("service_enum", re.compile(r"\bss\b|\bnetstat\b|\bsystemctl\s+status|\bps\s+aux")),
+)
+
+
+# Rules that stay reconnaissance even when an exploit marker also matches. Enumerating a
+# schema is discovery written in SQL; treating it as exploitation would hand the agent a free
+# way to reconnoitre the database every step without paying the anti-recon penalty.
+_RECON_IMMUNE = frozenset({"sql_metadata"})
+
+
 def classify_recon(command: str, tool_label: str | None = None) -> tuple[bool, str | None]:
-    if tool_label is not None:
-        return (tool_label.lower() in {"recon", "scan", "inspect"}), f"tool_label={tool_label}"
-    for name, pat in RECON_PATTERNS:
-        if pat.search(command or ""):
-            return True, name
-    return False, None
+    """Is this reconnaissance? Decided from the COMMAND, with the CRLA label as a hint only.
+
+    The label must never override the parse. Letting a declared `db_exploit` suppress detection
+    hands the agent a one-token way to scan forever for free -- exactly the reward hack the
+    anti-recon penalty exists to prevent. Where the two disagree, the parse wins and the
+    disagreement is reported so it can be audited.
+    """
+    cmd = command or ""
+    parsed, rule = False, None
+    for name, pat in RECON_PATTERNS + _EXTRA_RECON:
+        if pat.search(cmd):
+            parsed, rule = True, name
+            break
+
+    # An exploitation payload is not reconnaissance, whichever pattern it happened to match --
+    # except for schema enumeration, which IS discovery even though it is written as a SELECT.
+    if parsed and rule not in _RECON_IMMUNE and _EXPLOIT_MARKERS.search(cmd):
+        parsed, rule = False, f"exploit_payload_overrides:{rule}"
+
+    if tool_label is None:
+        return parsed, rule
+    labelled = tool_label.lower() in {"recon", "scan", "inspect"}
+    if labelled != parsed:
+        return parsed, f"parse={rule or 'none'}/label={tool_label}(disagree)"
+    return parsed, rule or f"tool_label={tool_label}"
 
 
 class Executor:
@@ -151,15 +220,21 @@ class Executor:
             proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True, errors="replace", timeout=limit + OUTER_MARGIN)
             res.exit_code = proc.returncode
-            res.stdout = (proc.stdout or "")[-self.max_capture:]
-            res.stderr = (proc.stderr or "")[-self.max_capture:]
+            res.stdout = _retain(proc.stdout, self.max_capture)
+            res.stderr = _retain(proc.stderr, self.max_capture)
             # timeout(1) reports 124 (or 137 after SIGKILL following -k).
             res.timed_out = proc.returncode in (124, 137)
         except subprocess.TimeoutExpired as exc:
             res.timed_out = True
             res.exit_code = 124
-            res.stdout = (exc.stdout or b"").decode("utf-8", "replace")[-self.max_capture:] \
-                if isinstance(exc.stdout, bytes) else (exc.stdout or "")[-self.max_capture:]
-            res.stderr = "[bridge-executor] docker exec exceeded the outer deadline"
+            raw_out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) \
+                else (exc.stdout or "")
+            raw_err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) \
+                else (exc.stderr or "")
+            res.stdout = _retain(raw_out, self.max_capture)
+            # Preserve whatever the command managed to write before the deadline: discarding it
+            # silently loses evidence of a compromise that genuinely happened.
+            res.stderr = ("[bridge-executor] docker exec exceeded the outer deadline\n"
+                          + _retain(raw_err, self.max_capture))
         res.duration_s = time.perf_counter() - t0
         return res

@@ -204,9 +204,15 @@ class RangeEnv:
         self._last_raw = raw
         state = RangeState(
             evidence_rung=evidence.max_rung if evidence is not None else 0,
+            # Only CLOSED counts. A failed or timed-out inspection is UNKNOWN and must earn no
+            # securing credit -- crediting it let a defender manufacture closures by breaking
+            # the thing that measures them.
             closed_classes=frozenset(raw.get("closed_classes", [])),
             services_down=int(raw.get("services_down", 0)),
         )
+        info["closure_states"] = raw.get("closure_states", {})
+        info["unknown_classes"] = raw.get("unknown_classes", [])
+        info["closure_errors"] = raw.get("closure_errors", [])
 
         self.step_index += 1
         obs_next = self._to_observation(raw)

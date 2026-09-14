@@ -8,6 +8,9 @@ Spec section 8, item 15.  Three properties are contractual:
   built by making the attacker run `nmap`.
 * **Deterministic.**  The command set is a module-level constant, identical on every call and
   in every episode.  It reads state; it never changes it.
+* **One sample per transition.**  `observation()` takes a single `Probe` and hands it to
+  `measure_closures()`, so service status and the closure guards can never disagree about
+  whether a service was up at that instant.
 * **Bounded latency.**  Every network check has an explicit connect timeout, the checks run
   concurrently inside a SINGLE `docker exec` per container, and the whole suite is wrapped in
   an outer subprocess timeout.  `probe()` returns a measured `latency_s` on every call so the
@@ -149,8 +152,16 @@ def observation(replica, *, history: list | None = None, detectors=None,
         "probe_latency_s": p.latency_s,
     }
     if include_closures and detectors is not None:
-        c = detectors.measure_closures()
+        # ONE probe sample per transition (report item MINOR 12).  `measure_closures` used to
+        # probe again on its own, so the closure guards could see a service up while the same
+        # transition's outage penalty saw it down -- during a restart, routinely.
+        c = detectors.measure_closures(probe_result=p)
         obs["closed_classes"] = sorted(c.closed)
+        obs["open_classes"] = sorted(c.open_classes)
+        obs["unknown_classes"] = sorted(c.unknown)
+        obs["closure_states"] = dict(c.states)
+        obs["closure_reasons"] = dict(c.reasons)
+        obs["closure_errors"] = list(c.errors)
         obs["closure_detail"] = c.detail
         obs["closure_latency_s"] = c.latency_s
     tail = list(history or [])[-max_history:]
