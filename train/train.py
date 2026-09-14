@@ -82,7 +82,7 @@ def main() -> None:
 
     # Claim the range. It is a single shared resource per replica: a test suite that resets it
     # mid-episode corrupts the run (and vice versa). tests/conftest.py honours this lock.
-    lock = Path("runs") / ".range.lock"
+    lock = Path("runs") / f".range{args.replica}.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
     lock.write_text(f"{os.getpid()} replica={args.replica} run={name}\n")
     atexit.register(lambda: lock.unlink(missing_ok=True))

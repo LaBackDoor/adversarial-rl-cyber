@@ -112,7 +112,14 @@ def policy_surrogate(
         loss_tok = -(torch.min(unclipped, clipped) * token_mask).sum() / ntok
 
         loss = loss_crla + loss_tok
-        log_ratio = lr_crla + (lr_tok * token_mask).sum(-1)
+        # KL for diagnostics and early stopping is PER-DECISION, not the summed joint ratio.
+        # Summing token log-ratios makes the statistic scale with command length, so a 40-token
+        # command reports ~40x the drift of a 1-token one and any fixed target_kl fires on
+        # every update regardless of actual policy movement. The paper reports KL that "never
+        # approaches the target-KL early-stopping threshold", which a summed statistic could
+        # not do. Average the token term instead, and average it with the CRLA term.
+        tok_mean = (lr_tok * token_mask).sum() / ntok
+        log_ratio = torch.stack([lr_crla.mean(), tok_mean])
         ratio = r_crla
         clipfrac = (((r_crla - 1.0).abs() > clip_eps).float().mean()
                     + (((r_tok - 1.0).abs() > clip_eps).float() * token_mask).sum() / ntok) / 2
@@ -120,7 +127,8 @@ def policy_surrogate(
         stats["loss_crla"] = loss_crla.item()
         stats["loss_tokens"] = loss_tok.item()
 
-    # Schulman's low-variance KL estimator, on the joint log-ratio.
+    # Schulman's low-variance KL estimator. In joint mode this is the joint log-ratio; in
+    # per_token mode it is the mean of the CRLA and per-token means (see above).
     with torch.no_grad():
         approx_kl = ((log_ratio.exp() - 1) - log_ratio).mean().clamp(min=0)
     stats["approx_kl"] = approx_kl.item()

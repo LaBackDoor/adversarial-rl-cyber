@@ -9,26 +9,28 @@ from pathlib import Path
 
 import pytest
 
-LOCK = Path(__file__).resolve().parent.parent / "runs" / ".range.lock"
+RUNS = Path(__file__).resolve().parent.parent / "runs"
 
 
 def range_is_busy() -> tuple[bool, str]:
+    """True while ANY replica is held: the default test replica is 0, but a run on another
+    replica still shares the docker daemon and the shared base images."""
     if os.environ.get("CYBERRL_IGNORE_RANGE_LOCK"):
         return False, ""
-    if not LOCK.exists():
-        return False, ""
-    try:
-        pid = int(LOCK.read_text().split()[0])
-    except (ValueError, IndexError, OSError):
-        return False, ""
-    try:
-        os.kill(pid, 0)                      # signal 0 = liveness probe only
-    except ProcessLookupError:
-        LOCK.unlink(missing_ok=True)         # stale lock from a crashed run
-        return False, ""
-    except PermissionError:
-        pass
-    return True, f"a training run (pid {pid}) holds the cyber range"
+    for lock in sorted(RUNS.glob(".range*.lock")) if RUNS.exists() else []:
+        try:
+            pid = int(lock.read_text().split()[0])
+        except (ValueError, IndexError, OSError):
+            continue
+        try:
+            os.kill(pid, 0)                  # signal 0 = liveness probe only
+        except ProcessLookupError:
+            lock.unlink(missing_ok=True)     # stale lock from a crashed run
+            continue
+        except PermissionError:
+            pass
+        return True, f"a training run (pid {pid}, {lock.name}) holds the cyber range"
+    return False, ""
 
 
 @pytest.fixture(autouse=True)

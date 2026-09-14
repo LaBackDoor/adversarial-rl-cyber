@@ -140,3 +140,27 @@ def test_value_clipping_limits_value_movement():
     unclipped = value_loss(new, old, ret, clip_eps=None)
     clipped = value_loss(new, old, ret, clip_eps=0.2)
     assert clipped > unclipped
+
+
+def test_approx_kl_does_not_scale_with_command_length():
+    """Early stopping must measure policy MOVEMENT, not how long the command was.
+
+    Regression: approx_kl was the SUMMED joint log-ratio, so a 40-token command reported ~40x
+    the drift of a short one and any fixed target_kl fired on every update.
+    """
+    torch.manual_seed(0)
+    kls = {}
+    for T in (5, 40):
+        B = 32
+        old_tok = torch.full((B, T), -2.0)
+        new_tok = old_tok + 0.05                      # same per-token drift at both lengths
+        mask = torch.ones(B, T, dtype=torch.bool)
+        f = FactoredLogProbs(logp_host=torch.full((B,), -0.75),
+                             logp_tool=torch.full((B,), -0.75), logp_tokens=new_tok,
+                             entropy_crla=torch.zeros(B), entropy_tokens=torch.zeros(B),
+                             value=torch.zeros(B))
+        _, st = policy_surrogate(f, torch.full((B,), -1.5), old_tok, torch.ones(B), mask,
+                                 mode="per_token")
+        kls[T] = st["approx_kl"]
+    assert kls[40] == pytest.approx(kls[5], rel=0.15), (
+        f"KL scaled with length: T=5 -> {kls[5]:.5f}, T=40 -> {kls[40]:.5f}")
