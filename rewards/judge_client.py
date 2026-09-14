@@ -220,6 +220,27 @@ def load_env_file(path: str | os.PathLike[str] | None = None) -> dict[str, str]:
     return out
 
 
+def resolve_api_keys(
+    names: Sequence[str] = DEFAULT_KEY_VARS,
+    env_file: str | os.PathLike[str] | None = None,
+) -> list[str]:
+    """Return EVERY distinct key found, in `names` order. Never logs a value.
+
+    Quota rotation needs all of them, not just the first: a key that exists but is out of
+    quota still "resolves", so first-match-wins silently degrades every judge call to the
+    fallback path. Observed live: MINIMAX_API_KEY returns HTTP 429 (Token Plan usage limit)
+    while MINIMAX_API_KEY_2 has quota.
+    """
+    out: list[str] = []
+    file_env = load_env_file(env_file)
+    for name in names:
+        for source in (os.environ.get(name), file_env.get(name)):
+            if source and source.strip() and source.strip() not in out:
+                out.append(source.strip())
+                break
+    return out
+
+
 def resolve_api_key(
     names: Sequence[str] = DEFAULT_KEY_VARS,
     env_file: str | os.PathLike[str] | None = None,
@@ -833,7 +854,11 @@ class Judge:
 
         # Credential: resolved once at construction, held only in a private
         # attribute, registered with the log redactor, never surfaced.
-        self.__api_key = resolve_api_key(self.cfg.api_key_env, self.cfg.env_file)
+        self.__api_keys = resolve_api_keys(self.cfg.api_key_env, self.cfg.env_file)
+        self.__key_idx = 0
+        for _k in self.__api_keys:
+            register_secret(_k)
+        self.__api_key = self.__api_keys[0] if self.__api_keys else None
         register_secret(self.__api_key)
 
         self._lock = threading.RLock()
@@ -982,6 +1007,22 @@ class Judge:
             self._fail_streak = 0
             self._breaker_opened_at = None
 
+    def _rotate_key(self) -> bool:
+        """Advance to the next credential after a quota rejection. False if none remain."""
+        keys = self._Judge__api_keys if hasattr(self, "_Judge__api_keys") else []
+        if len(keys) <= 1:
+            return False
+        nxt = self._Judge__key_idx + 1
+        if nxt >= len(keys):
+            return False
+        self._Judge__key_idx = nxt
+        self._Judge__api_key = keys[nxt]
+        with self._lock:
+            self.stats.key_rotations = getattr(self.stats, "key_rotations", 0) + 1
+        log.warning("judge credential %d/%d exhausted (HTTP 429); rotating to the next key",
+                    nxt, len(keys))
+        return True
+
     def _backoff(self, attempt: int) -> float:
         base = self.cfg.backoff_base_s * (2 ** attempt)
         delay = min(self.cfg.backoff_max_s, base)
@@ -1000,10 +1041,12 @@ class Judge:
     def _call_with_retry(self, observation: Any, agent: str) -> float | None:
         system, user = self._prompts(observation, agent)
         url = self._backend.url()
-        headers = self._backend.headers(self.__api_key or "")
         body = self._backend.body(system, user)
 
         for attempt in range(self.cfg.max_attempts):
+            # Rebuilt every attempt: a 429 rotates the credential ring, and headers captured
+            # before the loop would keep presenting the exhausted key.
+            headers = self._backend.headers(self.__api_key or "")
             with self._lock:
                 if self._breaker_is_open():
                     self.stats.breaker_skips += 1
@@ -1025,6 +1068,10 @@ class Judge:
                     if response.status_code not in self.cfg.retry_on_status:
                         # 401/403/404/422 will not fix themselves on retry.
                         return None
+                    # 429 means THIS key is out of quota; retrying it just burns the budget.
+                    # Rotate to the next key in the ring and retry immediately.
+                    if response.status_code == 429 and self._rotate_key():
+                        continue
                     self._sleep(self._backoff(attempt))
                     continue
                 text = self._backend.extract_text(response.json())

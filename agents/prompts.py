@@ -55,7 +55,8 @@ Taking a required service offline is penalised. Targets: {targets}
 
 @dataclass
 class PromptConfig:
-    enable_thinking: bool = True     # default per spec section 8 item 14, pending verification
+    enable_thinking: bool = True     # verification review: ON is the provisional default
+    repair_fences: bool = False      # paper counts markdown fences as a FAILURE, not a fixup
     history_steps: int = 4           # recent episode history included in the prompt
     max_obs_chars: int = 1200
 

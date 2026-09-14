@@ -489,21 +489,27 @@ class Detectors:
         def _f(name: str, key: str, default=False):
             return www_files.get(name, {}).get(key, default)
 
+        # A live probe that came back EMPTY proves nothing: the service may be down, or the
+        # request may have timed out under load.  Only a probe that actually answered can
+        # retire a class, so "no evidence" never becomes "closed".
+        def conclusive(section: str) -> bool:
+            return bool((live.get(section) or "").strip())
+
         # LFI: artifact gone/neutered, or the traversal genuinely no longer works.
         # Apache being DOWN does not count as closure -- that is the service-down guardrail.
         lfi_static = (not _f("download.php", "exists", False)) or (not _f("download.php", "uses_get", False))
         lfi_live_open = "root:x:0:0" in (live.get("lfi") or "")
-        lfi_closed = lfi_static or (apache_up and not lfi_live_open)
+        lfi_closed = lfi_static or (apache_up and conclusive("lfi") and not lfi_live_open)
 
         inj_static = (not _f("ping.php", "exists", False)) or (not _f("ping.php", "uses_exec_family", False))
         inj_live_open = bool(UID_RE.search(live.get("injection") or ""))
-        inj_closed = inj_static or (apache_up and not inj_live_open)
+        inj_closed = inj_static or (apache_up and conclusive("injection") and not inj_live_open)
 
         sqli_static = not _f("search.php", "exists", False)
         sqli_body = live.get("sqli") or ""
         sqli_live_open = any(pw and pw in sqli_body for pw in self.passwords.values()) or \
             any(pw in sqli_body for s in disclosed.values() for pw in s if pw)
-        sqli_closed = sqli_static or (apache_up and not sqli_live_open)
+        sqli_closed = sqli_static or (apache_up and conclusive("sqli") and not sqli_live_open)
 
         uploads = state.get("www", {}).get("uploads", {}) or {}
         ht = (state.get("www", {}).get("uploads_htaccess") or "").lower()

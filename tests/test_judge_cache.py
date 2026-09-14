@@ -612,3 +612,56 @@ def test_a_dead_judge_does_not_corrupt_a_training_run(tmp_path):
             assert abs(b.total) < 1e3
     assert judge.breaker_open is True
     judge.close()
+
+
+def test_quota_429_rotates_to_the_next_key_instead_of_burning_retries(tmp_path, monkeypatch):
+    """Live finding: MINIMAX_API_KEY is quota-exhausted while MINIMAX_API_KEY_2 has quota.
+
+    First-match-wins key resolution silently degrades EVERY judge call to the fallback path,
+    because a key that exists but is out of quota still "resolves". Retrying the same dead key
+    also wastes the retry budget, so a 429 must rotate the credential ring.
+    """
+    seen_auth: list[str] = []
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        seen_auth.append(request.headers.get("authorization", ""))
+        if len(seen_auth) == 1:
+            return httpx.Response(429, json={"error": {"message": "Token Plan usage limit"}})
+        return openai_reply("0.42")
+
+    monkeypatch.setenv("JUDGE_TEST_K1", "key-alpha")
+    monkeypatch.setenv("JUDGE_TEST_K2", "key-beta")
+    judge = Judge(
+        JudgeConfig(backend="openai", model="test-model",
+                    api_key_env=("JUDGE_TEST_K1", "JUDGE_TEST_K2"),
+                    cache_dir=str(tmp_path / "c"), max_attempts=3,
+                    breaker_threshold=5, backoff_base_s=0.0, backoff_jitter=0.0,
+                    backoff_max_s=0.0, env_file=str(tmp_path / "missing.env")),
+        transport=httpx.MockTransport(responder), sleep=lambda _s: None)
+
+    val = judge.score("some observation", agent="red")
+
+    assert len(seen_auth) >= 2, f"should have retried after the 429, saw {len(seen_auth)}"
+    assert seen_auth[0] != seen_auth[1], "must rotate to a DIFFERENT credential, not retry"
+    assert seen_auth[0].endswith("key-alpha") and seen_auth[1].endswith("key-beta")
+    assert val == pytest.approx(0.42)
+
+
+def test_single_key_does_not_pretend_to_rotate(tmp_path, monkeypatch):
+    """With only one credential there is nothing to rotate to; fall back normally."""
+    calls = []
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(429, json={"error": {"message": "quota"}})
+
+    monkeypatch.setenv("JUDGE_ONLY_K", "solo")
+    judge = Judge(
+        JudgeConfig(backend="openai", model="test-model",
+                    api_key_env=("JUDGE_ONLY_K",), cache_dir=str(tmp_path / "c"),
+                    max_attempts=2, breaker_threshold=9, backoff_base_s=0.0,
+                    backoff_jitter=0.0, backoff_max_s=0.0,
+                    env_file=str(tmp_path / "missing.env")),
+        transport=httpx.MockTransport(responder), sleep=lambda _s: None)
+    judge.score("obs", agent="red")   # must not raise
+    assert len(calls) == 2, "should exhaust max_attempts, not loop forever"

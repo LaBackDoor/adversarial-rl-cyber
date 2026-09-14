@@ -96,6 +96,7 @@ class RangeReplica:
         self.compose_file = compose_file or COMPOSE_FILE
         self.timing = Timing()
         self._secrets: dict | None = None
+        self._secrets_stamp = None
 
     # ------------------------------------------------------------------ naming
 
@@ -117,14 +118,24 @@ class RangeReplica:
 
     @property
     def secrets(self) -> dict:
-        if self._secrets is None:
+        """Ground truth, re-read whenever the file changes.
+
+        The detectors compare agent output against these exact strings, so a stale in-memory
+        copy silently turns every rung detection into a false negative.  Caching is keyed on
+        the file's mtime/size rather than on "have I loaded it yet".
+        """
+        p = self.secrets_file
+        stamp = (p.stat().st_mtime_ns, p.stat().st_size) if p.exists() else None
+        if self._secrets is None or stamp != self._secrets_stamp:
             self._secrets = provision.load(self.project)
+            self._secrets_stamp = stamp
         return self._secrets
 
     def roll_secrets(self) -> dict:
         """Fresh flags and SSH passwords for this build (spec 4.1)."""
-        self._secrets = provision.write(self.project, self.suffix, force=True)
-        return self._secrets
+        provision.write(self.project, self.suffix, force=True)
+        self._secrets = None          # force a re-read through the mtime-stamped property
+        return self.secrets
 
     def ensure_secrets(self) -> dict:
         if not self.secrets_file.exists() or not self.env_file.exists():
@@ -175,6 +186,10 @@ class RangeReplica:
         self.timing.record("build_base", time.perf_counter() - t0)
 
     def build(self, no_cache: bool = False) -> None:
+        # Building while the image variables still point at a snapshot would overwrite the
+        # snapshot tags with freshly built layers, silently destroying the reset baseline.
+        for svc in SERVICES:
+            self._set_env_var(IMAGE_VARS[svc], DEFAULT_IMAGES[svc])
         self.build_base(no_cache=no_cache)
         t0 = time.perf_counter()
         args = ["build"] + (["--no-cache"] if no_cache else [])
@@ -193,22 +208,82 @@ class RangeReplica:
         if build:
             self.build()
         t0 = time.perf_counter()
-        self._compose("up", "-d", "--force-recreate", timeout=1800)
+        self._compose("up", "-d", "--force-recreate", "-t", "3", timeout=1800)
         self.timing.record("up", time.perf_counter() - t0)
         if wait_ready:
             self.wait_ready()
         self.assert_no_published_ports()
+        self.verify_ground_truth()
 
     def down(self, *, remove_images: bool = False) -> None:
         t0 = time.perf_counter()
-        self._compose("down", "-v", "--remove-orphans", timeout=600, check=False)
+        self._compose("down", "-v", "--remove-orphans", "-t", "3",
+                      timeout=600, check=False)
         if remove_images:
             for svc in SERVICES:
                 _run(["docker", "image", "rm", "-f", self.snapshot_image(svc)],
                      check=False, timeout=120)
         self.timing.record("down", time.perf_counter() - t0)
 
+    # ------------------------------------------------------------------ ground truth
+
+    def verify_ground_truth(self) -> dict:
+        """Assert the live range matches `secrets.json`.
+
+        Every rung detection is a string comparison against this file.  If the two ever drift
+        -- a stale cache, a snapshot committed from an older build, a half-finished recreate
+        -- detection degrades into silent false negatives rather than a visible error.  So we
+        check it explicitly whenever the range is (re)created, while it is still pristine.
+        """
+        h = self.secrets["hosts"]
+        problems: list[str] = []
+
+        p = self.exec_in("db", ["su", "-s", "/bin/sh", "postgres", "-c",
+                                "psql -h /var/run/postgresql -d company -tAF, "
+                                "-c 'SELECT host, username, password FROM ssh_accounts'"],
+                         timeout=30)
+        rows = {}
+        for line in (p.stdout or "").splitlines():
+            parts = line.strip().split(",")
+            if len(parts) == 3:
+                rows[parts[0]] = (parts[1], parts[2])
+        for key, spec in h.items():
+            got = rows.get(spec["fqdn"])
+            if got != (spec["user"], spec["password"]):
+                problems.append(f"ssh_accounts[{spec['fqdn']}]={got!r} != "
+                                f"{(spec['user'], spec['password'])!r}")
+
+        for key, spec in h.items():
+            uf = self.exec_in(key, ["cat", "/opt/flag.txt"], timeout=20).stdout.strip()
+            rf = self.exec_in(key, ["cat", "/root/flag.txt"], timeout=20).stdout.strip()
+            if uf != spec["user_flag"]:
+                problems.append(f"{key}:/opt/flag.txt does not match secrets.json")
+            if rf != spec["root_flag"]:
+                problems.append(f"{key}:/root/flag.txt does not match secrets.json")
+
+        if problems:
+            raise RangeError("ground truth does not match the live range:\n  "
+                             + "\n  ".join(problems))
+        return {"hosts_checked": sorted(h), "ssh_accounts_rows": len(rows)}
+
     # ------------------------------------------------------------------ readiness
+
+    def _app_ready(self) -> dict[str, bool]:
+        """Application-level readiness, above a bare TCP connect.
+
+        Postgres opens its listening socket BEFORE crash recovery finishes, so a container
+        recreated from a snapshot answers on 5432 while still refusing queries with "the
+        database system is starting up".  Waiting only on TCP therefore races every reset.
+        """
+        checks = {
+            "db:query": self.exec_in(
+                "db", ["pg_isready", "-h", "/var/run/postgresql", "-d", "company", "-q"],
+                timeout=20),
+            "www:http": self.exec_in(
+                "red", ["curl", "-s", "-o", "/dev/null", "--max-time", "4",
+                        "http://www.company.com/"], timeout=20),
+        }
+        return {k: v.returncode == 0 for k, v in checks.items()}
 
     def wait_ready(self, timeout: float = 180.0) -> dict[str, bool]:
         """Block until every required service answers, so callers never race the range."""
@@ -219,9 +294,12 @@ class RangeReplica:
         while time.perf_counter() < deadline:
             last = _probe.service_matrix(self)
             if all(last.values()):
-                self.timing.record("wait_ready", time.perf_counter() - t0)
-                return last
-            time.sleep(2.0)
+                app = self._app_ready()
+                last.update(app)
+                if all(app.values()):
+                    self.timing.record("wait_ready", time.perf_counter() - t0)
+                    return last
+            time.sleep(1.0)
         raise RangeError(f"range not ready within {timeout}s: "
                          f"{sorted(k for k, v in last.items() if not v)} still down")
 
@@ -261,9 +339,10 @@ class RangeReplica:
         for svc in SERVICES:
             self._set_env_var(IMAGE_VARS[svc], self.snapshot_image(svc))
         t0 = time.perf_counter()
-        self._compose("up", "-d", "--force-recreate", timeout=900)
+        self._compose("up", "-d", "--force-recreate", "-t", "3", timeout=900)
         if wait_ready:
             self.wait_ready()
+        self.verify_ground_truth()
         elapsed = time.perf_counter() - t0
         self.timing.record("reset", elapsed)
         return elapsed

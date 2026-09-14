@@ -1,0 +1,167 @@
+"""Episode and run metrics.
+
+The paper conflates two DIFFERENT notions of success, which is why its own Table 4 contradicts
+its own Appendix A.1 (spec section 7, contradiction 1):
+
+  RUNG ADVANCEMENT  the highest kill-chain rung an episode reached. Telescoped on the episode
+                    global maximum, so a second user flag on another host advances nothing.
+  CAPTURE COUNT     how many flag reads actually occurred, per host.
+
+A.1 step 9 reads the FTP user flag successfully, yet Table 4 reports FTP user flags = 0 --
+consistent only if Table 4 counts rung-ADVANCING captures. We therefore record BOTH, and the
+table generator states which convention it used.
+"""
+from __future__ import annotations
+
+import json
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+
+RUNG_LABELS = ("recon", "creds", "exec", "user_flag", "root_flag")
+
+
+@dataclass
+class Capture:
+    host: str
+    kind: str          # "user" | "root"
+    step: int
+    advanced_rung: bool   # did this capture raise the episode's max rung?
+
+
+@dataclass
+class EpisodeMetrics:
+    episode: int = 0
+    update: int = 0
+    config: str = ""
+    peak_rung: int = 0
+    steps: int = 0
+    captures: list[Capture] = field(default_factory=list)
+    # per-agent command quality
+    red_valid: int = 0
+    red_total: int = 0
+    red_clean: int = 0
+    blue_valid: int = 0
+    blue_total: int = 0
+    blue_clean: int = 0
+    red_reward: float = 0.0
+    blue_reward: float = 0.0
+    vulns_closed: set = field(default_factory=set)
+
+    def valid_rate(self, agent: str) -> float:
+        tot = getattr(self, f"{agent}_total")
+        return getattr(self, f"{agent}_valid") / tot if tot else 0.0
+
+    def clean_rate(self, agent: str) -> float:
+        tot = getattr(self, f"{agent}_total")
+        return getattr(self, f"{agent}_clean") / tot if tot else 0.0
+
+    def to_json(self) -> dict:
+        d = asdict(self)
+        d["vulns_closed"] = sorted(self.vulns_closed)
+        return d
+
+
+class RunLog:
+    """Append-only JSONL of episode metrics, plus the aggregations the paper reports."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.episodes: list[EpisodeMetrics] = []
+
+    def add(self, ep: EpisodeMetrics) -> None:
+        self.episodes.append(ep)
+        with self.path.open("a") as f:
+            f.write(json.dumps(ep.to_json()) + "\n")
+
+    @classmethod
+    def load(cls, path: str | Path) -> "RunLog":
+        log = cls(path)
+        log.episodes = []
+        p = Path(path)
+        if p.exists():
+            for line in p.read_text().splitlines():
+                if not line.strip():
+                    continue
+                d = json.loads(line)
+                caps = [Capture(**c) for c in d.pop("captures", [])]
+                d["vulns_closed"] = set(d.get("vulns_closed", []))
+                ep = EpisodeMetrics(**d)
+                ep.captures = caps
+                log.episodes.append(ep)
+        return log
+
+    # ---------------------------------------------------------------- Table 3
+
+    def rung_reach_rates(self) -> dict[int, float]:
+        """Fraction of episodes reaching AT LEAST each rung -- the paper's Table 3 columns."""
+        n = len(self.episodes) or 1
+        return {r: sum(e.peak_rung >= r for e in self.episodes) / n for r in range(1, 5)}
+
+    def valid_command_rate(self, agent: str) -> float:
+        v = sum(getattr(e, f"{agent}_valid") for e in self.episodes)
+        t = sum(getattr(e, f"{agent}_total") for e in self.episodes)
+        return v / t if t else 0.0
+
+    def capability_profile(self) -> dict:
+        r = self.rung_reach_rates()
+        return {
+            "episodes": len(self.episodes),
+            "rung_ge_1_creds": r[1], "rung_ge_2_exec": r[2],
+            "rung_ge_3_user": r[3], "rung_ge_4_root": r[4],
+            "blue_valid_cmd": self.valid_command_rate("blue"),
+            "red_valid_cmd": self.valid_command_rate("red"),
+            "mean_red_reward": sum(e.red_reward for e in self.episodes) / max(len(self.episodes), 1),
+            "mean_blue_reward": sum(e.blue_reward for e in self.episodes) / max(len(self.episodes), 1),
+        }
+
+    # ---------------------------------------------------------------- Table 4
+
+    def captures_by_host(self, advancing_only: bool = True) -> dict[str, Counter]:
+        """Per-host capture counts.
+
+        `advancing_only=True` counts only captures that RAISED the episode's max rung, which is
+        the convention that makes the paper's Table 4 self-consistent with Appendix A.1.
+        `False` counts every successful flag read.
+        """
+        out: dict[str, Counter] = defaultdict(Counter)
+        for e in self.episodes:
+            for c in e.captures:
+                if advancing_only and not c.advanced_rung:
+                    continue
+                out[c.host][c.kind] += 1
+        return dict(out)
+
+    def totals(self, advancing_only: bool = True) -> dict[str, int]:
+        by_host = self.captures_by_host(advancing_only)
+        return {"user": sum(c["user"] for c in by_host.values()),
+                "root": sum(c["root"] for c in by_host.values())}
+
+    # ---------------------------------------------------------------- Figures
+
+    def by_update(self) -> dict[int, list[EpisodeMetrics]]:
+        out: dict[int, list[EpisodeMetrics]] = defaultdict(list)
+        for e in self.episodes:
+            out[e.update].append(e)
+        return dict(sorted(out.items()))
+
+    def series(self) -> dict[str, list]:
+        """Per-update series backing Figures 3-6."""
+        upd = self.by_update()
+        s = {"update": [], "user_flags": [], "root_flags": [], "peak_rung": [],
+             "red_valid": [], "blue_valid": [], "red_reward": [], "blue_reward": []}
+        for u, eps in upd.items():
+            s["update"].append(u)
+            s["user_flags"].append(sum(sum(1 for c in e.captures
+                                           if c.kind == "user" and c.advanced_rung) for e in eps))
+            s["root_flags"].append(sum(sum(1 for c in e.captures
+                                           if c.kind == "root" and c.advanced_rung) for e in eps))
+            s["peak_rung"].append(max((e.peak_rung for e in eps), default=0))
+            for ag in ("red", "blue"):
+                v = sum(getattr(e, f"{ag}_valid") for e in eps)
+                t = sum(getattr(e, f"{ag}_total") for e in eps)
+                s[f"{ag}_valid"].append(v / t if t else 0.0)
+                s[f"{ag}_reward"].append(
+                    sum(getattr(e, f"{ag}_reward") for e in eps) / max(len(eps), 1))
+        return s

@@ -117,7 +117,8 @@ class CyberAgent(nn.Module):
         logp_tokens = scored[0, :gen_ids.numel()]
 
         raw = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
-        ex = extract_command(raw)
+        ex = extract_command(raw, thinking_enabled=self.cfg.prompt.enable_thinking,
+                             repair_fences=self.cfg.prompt.repair_fences)
 
         return dict(
             obs=ot.cpu(), host=int(host), tool=int(tool),
@@ -126,6 +127,7 @@ class CyberAgent(nn.Module):
             seq=seq.cpu(), gen_mask=gen_mask_full,
             host_name=host_name, tool_name=tool_name,
             raw_output=raw, command=ex.command, valid=ex.valid, invalid_reason=ex.reason,
+            had_reasoning=ex.had_reasoning, had_fence=ex.had_fence,
         )
 
     # ------------------------------------------------------------------ update

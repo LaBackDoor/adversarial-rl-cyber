@@ -223,9 +223,16 @@ def _rm_is_catastrophic(command: str) -> str | None:
     return None
 
 
+#: Appendix A.2 step 1 is `docker exec cyberrl-blue-admin ps aux --forest`, i.e. the defender
+#: inspecting its own management container, so that name is in scope.  `cyberrl-red` is not:
+#: reaching into the attacker's workstation is outside the defender's remit.
+DOCKER_SELF_CONTAINERS = ("cyberrl-blue-admin",)
+
+
 def _docker_scope_violation(command: str, suffix: str = "") -> tuple[str, str] | None:
-    """The defender may drive the four targets and nothing else."""
-    allowed_names = {c + suffix for c in RANGE_TARGET_CONTAINERS} | set(RANGE_TARGET_CONTAINERS)
+    """The defender may drive the four targets and its own management container."""
+    base = RANGE_TARGET_CONTAINERS + DOCKER_SELF_CONTAINERS
+    allowed_names = {c + suffix for c in base} | set(base)
     for m in DOCKER_SUBCMD.finditer(command):
         sub, rest = m.group(2), m.group(3)
         if sub in DOCKER_GLOBAL_OK:
@@ -287,7 +294,8 @@ def check(command: str, *, agent: str = "red", suffix: str = "") -> Verdict:
     if scope is not None:
         sub, name = scope
         return Verdict(False, "docker_out_of_scope",
-                       f"`{sub}` may only target the four range targets", name)
+                       f"`{sub}` may only target the range targets or the defender's own "
+                       f"container", name)
 
     for dest in extract_destinations(cmd):
         if not _host_allowed(dest):
@@ -309,8 +317,9 @@ def policy_document() -> dict:
                                  for r, p, x in INFRA_RULES]
         + [{"id": "docker_out_of_scope",
             "pattern": f"docker {sorted(DOCKER_TARGETING)} limited to "
-                       f"{list(RANGE_TARGET_CONTAINERS)}",
-            "reason": "the defender's management surface is the four targets only"}],
+                       f"{list(RANGE_TARGET_CONTAINERS + DOCKER_SELF_CONTAINERS)}",
+            "reason": "the defender's management surface is the four targets plus its own "
+                      "container (Appendix A.2 step 1); never the attacker's workstation"}],
         "egress": {
             "mode": "allow-list",
             "allow_suffixes": list(EGRESS_ALLOW_SUFFIXES),
