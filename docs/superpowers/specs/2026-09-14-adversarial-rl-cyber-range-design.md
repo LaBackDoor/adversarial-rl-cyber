@@ -517,3 +517,44 @@ while `MINIMAX_API_KEY_2` has quota. First-match-wins key resolution treats an e
 would be a constant. Fixed: resolve the full key ring and rotate on 429, rebuilding auth
 headers per attempt. Working model is `MiniMax-M3` on both backends (1.6 s anthropic,
 6.6 s openai median); `MiniMax-M2.7` works but is 3-10x slower and hits the 20 s timeout.
+
+## A11. Defects found by adversarial review of the PPO implementation
+
+An independent reviewer was asked to find bugs in the hand-rolled PPO, with the explicit
+instruction that "a plausible-looking training curve is not evidence of correctness". It
+returned 8 MAJOR defects; two more were found alongside. All are fixed and regression-tested.
+They are recorded because most would have produced believable curves while being wrong.
+
+| # | Defect | Effect if unfixed |
+|---|---|---|
+| 1 | Generation used `temperature=0.8`, `top_p=0.9`; scoring used the raw softmax | Rollouts drawn from `q`, ratio computed from `p`. The policy gradient is biased and does not vanish on-policy. Fixed by applying temperature identically in both paths and pinning `top_p=1.0` (nucleus truncation cannot be reproduced when scoring, so it is rejected rather than silently mismatched). |
+| 2 | Gradient accumulation scaled a per-SAMPLE and a per-TOKEN term by the same `len(sub)/len(idx)` | For commands of length 10 and 100 this weights short-command tokens `1/20` and long-command tokens `1/200` instead of `1/110` each -- a change of gradient DIRECTION. Fixed by passing both true minibatch denominators. |
+| 3 | `AgentAction.valid` used `res.allowed` (permission) as evidence of execution | `echo ok &&` passes extraction, fails `bash -n`, never runs, and collected `+0.015` instead of the `-1.0` forfeit. Corrupts both reward and the headline valid-command metric. Validity now requires extraction AND `bash -n` AND actual execution. |
+| 4 | `RangeEnv.step()` executed red then blue in dict order | Red always got its exploitation attempt before blue's same-step remediation -- precisely the alternating-turn structure the paper argues against as unrealistic. Now concurrent. |
+| 5 | `kl_coef` differentiated `E[log p_new - log p_ref]` over stored samples | The reference term is constant and the score-function term is missing, so the gradient is ~0 regardless of how far the policies differ: it looks like regularisation and regularises nothing. Now a `no_grad` DIAGNOSTIC for Figure 7; `kl_coef > 0` raises. Drift is controlled by target-KL early stopping, as in the paper. |
+| 6 | Early stopping was decided after a whole epoch of optimizer steps | A minibatch already past `target_kl` still stepped, and so did every later one. Now checked before each step, discarding the breaching gradients. |
+| 7 | Joint mode computed `exp()` of a summed log-ratio | 100 tokens improving from -2 to -1 gives `exp(100)=inf`: the clipped loss still prints finite while backward produces NaN, which grad-norm clipping cannot catch. Now clamped. |
+| 8 | Judge shaping never applied a zero terminal potential | Leaves an action-dependent terminal potential in the return and breaks the PBRS invariance the paper invokes. Only reachable at `judge_beta > 0`. |
+| 9 | Old-log-prob recompute chunked differently from training for some `(n, minibatch, microbatch)` combinations | Reintroduces exactly the batch-composition error the recompute exists to remove. Now derived from the same partition. |
+| 10 | `normalize()` used `std()` with Bessel's correction | A single-transition rollout yields NaN advantages, and adding epsilon cannot repair a NaN. |
+
+Two further defects were found by reading the same code independently:
+
+- **`_concat` right-padded LM sequences that the buffer left-pads.** Any episode shorter than
+  the batch maximum had its generated span pushed off the end, so the tail-only scorer read the
+  WRONG tokens. Token-indexed arrays right-pad; LM sequences left-pad.
+- **Left padding without explicit `position_ids`.** The model falls back to `arange`, giving
+  every padded row the wrong positional encoding. `act()` was unaffected (single unpadded row),
+  so only batched training was wrong.
+
+Note on sampling: the paper states no sampling parameters. `temperature=1.0` is not a
+preference but a correctness requirement given defect 1 -- it is the only setting at which the
+sampled and scored distributions coincide without reproducing nucleus truncation in the scorer.
+
+### Process note
+
+Two of these (3 and the `_concat` padding bug) were caught only because the reward and scoring
+paths had regression tests asserting a specific numeric contract rather than "training runs".
+One (the two-agent `NameError`) was NOT caught, because the only end-to-end smoke test ran
+red-only and the two-agent path took a different branch; it crashed on the first step of a live
+run. `tests/test_env_step_contract.py` now covers that path with fakes.
