@@ -26,7 +26,8 @@ class PPOConfig:
     value_coef: float = 0.5
     entropy_coef_crla: float = 0.01   # CRLA heads have no reference policy, so entropy not KL
     entropy_coef_tokens: float = 0.0
-    kl_coef: float = 0.0              # optional explicit KL-to-reference penalty on LM tokens
+    kl_coef: float = 0.0              # must stay 0: see the note in update() -- a sampled
+                                      # log-prob difference has no valid KL gradient
     max_grad_norm: float = 1.0
     target_kl: float | None = 0.02    # paper confirms early stopping exists, not its value
     log_reference_kl: bool = True     # Figure 7's "mean KL to the reference policy"
@@ -56,6 +57,12 @@ class PPO:
     def __init__(self, policy, config: PPOConfig | None = None, optimizer=None):
         self.policy = policy
         self.cfg = config or PPOConfig()
+        if (config or PPOConfig()).kl_coef:
+            raise NotImplementedError(
+                "kl_coef > 0 is not supported: differentiating E[log p_new - log p_ref] over "
+                "stored samples does not yield the KL gradient (constant reference term, "
+                "missing score-function term), so it would regularise nothing. Drift is "
+                "controlled by target_kl early stopping, as in the paper.")
         self.opt = optimizer or torch.optim.AdamW(
             [p for p in policy.parameters() if p.requires_grad], lr=self.cfg.lr)
 
@@ -69,6 +76,15 @@ class PPO:
         order = torch.randperm(n) if shuffle else torch.arange(n)
         mb = self.cfg.minibatch_size
         return [order[i:i + mb] for i in range(0, n, mb)]
+
+    def _microbatches(self, batches: list[torch.Tensor], n: int) -> list[torch.Tensor]:
+        """Flatten the minibatch partition into the exact microbatches training will use."""
+        micro = self.cfg.grad_accum_microbatch
+        out: list[torch.Tensor] = []
+        for idx in batches:
+            step = micro or len(idx)
+            out += [idx[i:i + step] for i in range(0, len(idx), step)]
+        return out
 
     def _action(self, roll: Rollout, idx: torch.Tensor) -> FactoredAction:
         return FactoredAction(
@@ -93,10 +109,12 @@ class PPO:
         batches = self._partition(n, shuffle=False)
         if cfg.recompute_old_logprobs:
             with torch.no_grad():
-                micro0 = cfg.grad_accum_microbatch or cfg.minibatch_size
-                recompute_batches = [torch.arange(i, min(i + micro0, n))
-                                     for i in range(0, n, micro0)]
-                for idx in recompute_batches:
+                # Chunk EXACTLY as training will. Deriving chunks independently gives different
+                # batch composition for some (n, minibatch, microbatch) combinations -- e.g.
+                # n=10, mb=5, micro=3 recomputes [0,1,2][3,4,5][6,7,8][9] but trains on
+                # [0,1,2][3,4][5,6,7][8,9] -- which reintroduces the very batch-composition
+                # log-prob error this recompute exists to remove.
+                for idx in self._microbatches(batches, n):
                     new_lp = self.policy.evaluate(roll.obs[idx], self._action(roll, idx))
                     roll.logp_crla[idx] = new_lp.logp_crla.detach().float().cpu()
                     lp = new_lp.logp_tokens.detach().float().cpu()
@@ -115,6 +133,10 @@ class PPO:
                 self.opt.zero_grad(set_to_none=True)
                 micro = cfg.grad_accum_microbatch or len(idx)
                 chunks = [idx[i:i + micro] for i in range(0, len(idx), micro)]
+                # True minibatch denominators, so accumulated microbatches reproduce the
+                # full-batch objective for BOTH the per-sample and per-token terms.
+                n_samples_total = int(len(idx))
+                n_tokens_total = int(roll.token_mask[idx].sum().clamp(min=1))
                 mb_stats = {"policy_loss": [], "value_loss": [], "entropy": [],
                             "approx_kl": [], "clipfrac": [], "ref_kl": []}
 
@@ -126,7 +148,8 @@ class PPO:
 
                     p_loss, pstats = policy_surrogate(
                         new, to(roll.logp_crla[sub]), to(roll.logp_tokens[sub]), to(adv[sub]),
-                        to(roll.token_mask[sub]), clip_eps=cfg.clip_eps, mode=cfg.ratio_mode)
+                        to(roll.token_mask[sub]), clip_eps=cfg.clip_eps, mode=cfg.ratio_mode,
+                        n_samples_total=n_samples_total, n_tokens_total=n_tokens_total)
                     v_loss = value_loss(new.value, to(roll.value[sub]), to(roll.ret[sub]),
                                         cfg.value_clip_eps)
                     ent_crla = new.entropy_crla.mean()
@@ -137,43 +160,62 @@ class PPO:
                     # quantity from approx_kl, which measures drift from the rollout policy
                     # within this update. Computed on LM tokens only: the CRLA and value heads
                     # are freshly initialised and have no reference to diverge from.
-                    ref_kl_t = torch.zeros((), device=dev)
+                    # DIAGNOSTIC ONLY, and computed under no_grad deliberately.
+                    # E[log p_new - log p_ref] over stored samples is an unbiased ESTIMATE of
+                    # the forward KL, but differentiating it does not give the KL's gradient:
+                    # the reference term is constant and the score-function term is missing, so
+                    # the gradient is ~0 even when the policies differ substantially. Adding it
+                    # to the loss would look like regularisation while doing nothing. The paper
+                    # controls drift with target-KL EARLY STOPPING, not a KL penalty, so that
+                    # is what we implement; `kl_coef` is rejected rather than silently inert.
+                    ref_kl_t = 0.0
                     if cfg.log_reference_kl and getattr(self.policy, "lm", None) is not None:
-                        ref_lp = self.policy.reference_logp(self._action(roll, sub))
-                        mask = to(roll.token_mask[sub])
-                        ntok = mask.sum().clamp(min=1)
-                        ref_kl_t = (((new.logp_tokens - ref_lp) * mask).sum() / ntok)
+                        with torch.no_grad():
+                            ref_lp = self.policy.reference_logp(self._action(roll, sub))
+                            mask = to(roll.token_mask[sub])
+                            ntok = mask.sum().clamp(min=1)
+                            ref_kl_t = float(((new.logp_tokens.detach() - ref_lp) * mask
+                                              ).sum() / ntok)
 
-                    loss = (p_loss
-                            + cfg.value_coef * v_loss
-                            - cfg.entropy_coef_crla * ent_crla
-                            - cfg.entropy_coef_tokens * ent_tok
-                            + cfg.kl_coef * ref_kl_t)
-                    # Weight by share of the minibatch so accumulation equals one big batch.
-                    (loss * (len(sub) / len(idx))).backward()
+                    # p_loss is already normalised by the WHOLE minibatch (above), so it is
+                    # not rescaled here. The value and entropy terms are per-sample means over
+                    # this microbatch, so they take the sample share.
+                    share = len(sub) / len(idx)
+                    ((p_loss)
+                     + share * (cfg.value_coef * v_loss
+                                - cfg.entropy_coef_crla * ent_crla
+                                - cfg.entropy_coef_tokens * ent_tok)).backward()
 
                     mb_stats["policy_loss"].append(p_loss.item())
                     mb_stats["value_loss"].append(v_loss.item())
                     mb_stats["entropy"].append(ent_crla.item())
                     mb_stats["approx_kl"].append(pstats["approx_kl"])
                     mb_stats["clipfrac"].append(pstats["clipfrac"])
-                    mb_stats["ref_kl"].append(float(ref_kl_t.detach()))
-                    del new, loss, p_loss, v_loss
+                    mb_stats["ref_kl"].append(ref_kl_t)
+                    del new, p_loss, v_loss
+
+                for k, v in mb_stats.items():
+                    acc[k].append(sum(v) / max(len(v), 1))
+                mb_kl = acc["approx_kl"][-1]
+                epoch_kls.append(mb_kl)
+
+                # Check BEFORE stepping. Deciding after the epoch means a minibatch already
+                # past the threshold still gets its optimizer step, and every remaining
+                # minibatch gets one too -- so the run drifts well beyond target_kl before
+                # anything stops it.
+                if cfg.target_kl is not None and mb_kl > cfg.target_kl:
+                    self.opt.zero_grad(set_to_none=True)   # discard the breaching gradients
+                    st.early_stopped = True
+                    break
 
                 torch.nn.utils.clip_grad_norm_(
                     [p for p in self.policy.parameters() if p.requires_grad],
                     cfg.max_grad_norm)
                 self.opt.step()
 
-                for k, v in mb_stats.items():
-                    acc[k].append(sum(v) / max(len(v), 1))
-                epoch_kls.append(acc["approx_kl"][-1])
-
             st.epochs_run = epoch + 1
-            if cfg.target_kl is not None and epoch_kls:
-                if sum(epoch_kls) / len(epoch_kls) > cfg.target_kl:
-                    st.early_stopped = True
-                    break
+            if st.early_stopped:
+                break
 
         mean = lambda k: sum(acc[k]) / max(len(acc[k]), 1)
         st.policy_loss, st.value_loss = mean("policy_loss"), mean("value_loss")

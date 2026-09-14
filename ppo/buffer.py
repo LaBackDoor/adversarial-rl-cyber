@@ -110,4 +110,12 @@ def compute_gae(roll: Rollout, gamma: float = 0.99, lam: float = 0.95,
 
 
 def normalize(x: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    return (x - x.mean()) / (x.std() + eps)
+    """Standardise advantages, safely for tiny rollouts.
+
+    torch.std() applies Bessel's correction by default, so a SINGLE transition yields NaN --
+    and adding epsilon does not repair a NaN. A one-element rollout also has nothing to
+    standardise against, so it is left alone.
+    """
+    if x.numel() < 2:
+        return x - x.mean()
+    return (x - x.mean()) / (x.std(correction=0) + eps)

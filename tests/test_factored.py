@@ -164,3 +164,87 @@ def test_approx_kl_does_not_scale_with_command_length():
         kls[T] = st["approx_kl"]
     assert kls[40] == pytest.approx(kls[5], rel=0.15), (
         f"KL scaled with length: T=5 -> {kls[5]:.5f}, T=40 -> {kls[40]:.5f}")
+
+
+def test_accumulated_microbatches_equal_one_large_batch():
+    """Gradient accumulation must reproduce the full-batch objective for RAGGED commands.
+
+    Regression: a single len(sub)/len(idx) scale is right for the per-SAMPLE CRLA term and
+    wrong for the per-TOKEN term. With commands of length 10 and 100 it gave short-command
+    tokens 1/20 of the gradient and long-command tokens 1/200 instead of 1/110 each --
+    changing gradient DIRECTION, not just scale.
+    """
+    torch.manual_seed(0)
+    B, T = 2, 100
+    mask = torch.zeros(B, T, dtype=torch.bool)
+    mask[0, :10] = True          # short command
+    mask[1, :100] = True         # long command
+    old_crla = torch.full((B,), -1.5)
+    old_tok = torch.full((B, T), -2.0)
+    adv = torch.tensor([1.0, -1.0])
+
+    def make(requires_grad=True):
+        c = torch.full((B,), -0.75, requires_grad=requires_grad)
+        t = torch.full((B, T), -2.0, requires_grad=requires_grad)
+        return c, t, FactoredLogProbs(
+            logp_host=c, logp_tool=torch.full((B,), -0.75), logp_tokens=t,
+            entropy_crla=torch.zeros(B), entropy_tokens=torch.zeros(B), value=torch.zeros(B))
+
+    n_tok = int(mask.sum())
+    # one big batch
+    c1, t1, f1 = make()
+    loss, _ = policy_surrogate(f1, old_crla, old_tok, adv, mask,
+                               n_samples_total=B, n_tokens_total=n_tok)
+    loss.backward()
+    full_c, full_t = c1.grad.clone(), t1.grad.clone()
+
+    # the same thing as two microbatches of one, with the SAME totals
+    c2, t2, _ = make()
+    acc_c = torch.zeros(B); acc_t = torch.zeros(B, T)
+    for i in range(B):
+        ci = torch.full((1,), -0.75, requires_grad=True)
+        ti = torch.full((1, T), -2.0, requires_grad=True)
+        fi = FactoredLogProbs(logp_host=ci, logp_tool=torch.full((1,), -0.75), logp_tokens=ti,
+                              entropy_crla=torch.zeros(1), entropy_tokens=torch.zeros(1),
+                              value=torch.zeros(1))
+        li, _ = policy_surrogate(fi, old_crla[i:i+1], old_tok[i:i+1], adv[i:i+1],
+                                 mask[i:i+1], n_samples_total=B, n_tokens_total=n_tok)
+        li.backward()
+        acc_c[i] = ci.grad[0]; acc_t[i] = ti.grad[0]
+
+    assert torch.allclose(full_c, acc_c, atol=1e-6), "CRLA gradient differs under accumulation"
+    assert torch.allclose(full_t, acc_t, atol=1e-6), "token gradient differs under accumulation"
+
+
+def test_joint_mode_does_not_overflow_to_nan():
+    """exp() of a SUMMED log-ratio overflows float32; the loss looks finite, backward is NaN."""
+    B, T = 4, 100
+    old_tok = torch.full((B, T), -2.0)
+    new_tok = torch.full((B, T), -1.0, requires_grad=True)   # +1 per token over 100 tokens
+    mask = torch.ones(B, T, dtype=torch.bool)
+    f = FactoredLogProbs(logp_host=torch.full((B,), -0.75), logp_tool=torch.full((B,), -0.75),
+                         logp_tokens=new_tok, entropy_crla=torch.zeros(B),
+                         entropy_tokens=torch.zeros(B), value=torch.zeros(B))
+    loss, st = policy_surrogate(f, torch.full((B,), -1.5), old_tok, torch.ones(B), mask,
+                                mode="joint")
+    loss.backward()
+    assert torch.isfinite(loss), "loss must be finite"
+    assert torch.isfinite(new_tok.grad).all(), "backward produced non-finite gradients"
+
+
+def test_singleton_advantage_normalisation_is_not_nan():
+    """A one-transition rollout must not poison the update with NaN advantages."""
+    from ppo.buffer import normalize
+    assert torch.isfinite(normalize(torch.tensor([2.5]))).all()
+    assert torch.isfinite(normalize(torch.tensor([1.0, 3.0]))).all()
+
+
+def test_recompute_chunks_match_training_chunks():
+    """Recompute must use identical batch COMPOSITION, or it reintroduces the bias it removes."""
+    from ppo.ppo import PPO, PPOConfig
+    from tests.toy import ToyPolicy
+    algo = PPO(ToyPolicy(), PPOConfig(minibatch_size=5, grad_accum_microbatch=3,
+                                      target_kl=None))
+    batches = algo._partition(10, shuffle=False)
+    micro = algo._microbatches(batches, 10)
+    assert [t.tolist() for t in micro] == [[0, 1, 2], [3, 4], [5, 6, 7], [8, 9]]

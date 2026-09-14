@@ -39,8 +39,13 @@ class PolicyConfig:
     lora_alpha: int = 32
     lora_dropout: float = 0.0
     max_new_tokens: int = 128
-    temperature: float = 0.8
-    top_p: float = 0.9
+    # PPO's importance ratio must be taken against the distribution the actions were SAMPLED
+    # from. generate() applies temperature and nucleus truncation, but the scorer sees the raw
+    # softmax, so with temperature != 1 or top_p < 1 the rollouts come from q while the ratio
+    # is computed from p -- the gradient is biased and does not vanish on-policy. Temperature
+    # is applied identically in both paths below; nucleus truncation cannot be, so it is off.
+    temperature: float = 1.0
+    top_p: float = 1.0
     max_prompt_tokens: int = 1536
     prompt: PromptConfig = None
 
@@ -62,6 +67,11 @@ class CyberAgent(nn.Module):
             self._load_lm()
 
     def _load_lm(self) -> None:
+        if self.cfg.top_p != 1.0:
+            raise ValueError(
+                "top_p < 1 truncates the sampling distribution but cannot be reproduced in "
+                "scoring, so PPO would optimise a ratio against the wrong distribution. "
+                "Use temperature (applied in both paths) to control exploration instead.")
         from peft import LoraConfig, get_peft_model
         self.tokenizer = AutoTokenizer.from_pretrained(self.cfg.model_name)
         if self.tokenizer.pad_token_id is None:
@@ -104,11 +114,9 @@ class CyberAgent(nn.Module):
         seq = out.sequences[0]
         gen_ids = seq[plen:]
 
-        # Score the generated span under the MODEL's own distribution, not the warped sampling
-        # distribution that generate() returns in out.scores. Temperature and top_p are
-        # exploration devices applied by the sampler; PPO's importance ratio must be taken with
-        # respect to the policy being optimised. Using the warped scores here would make the
-        # ratio differ from 1.0 on the very first PPO epoch and bias every update.
+        # Score through the SAME path the PPO update will use, rather than reading
+        # out.scores. This keeps the epoch-0 ratio at exactly 1.0 and, together with
+        # temperature being applied identically in _score_tokens, keeps sampling on-policy.
         gen_mask_full = torch.zeros(seq.numel(), dtype=torch.bool)
         gen_mask_full[plen:] = True
         scored, _ = self._score_tokens(FactoredAction(
@@ -189,6 +197,8 @@ class CyberAgent(nn.Module):
             return z, torch.zeros(B, device=self.device)
 
         sel_logits = logits[bi, pi].float()             # (n_gen, V)
+        if self.cfg.temperature != 1.0:                 # identical warp to generate()
+            sel_logits = sel_logits / self.cfg.temperature
         sel_target = target[bi, pi]                     # (n_gen,)
         logsm = torch.log_softmax(sel_logits, dim=-1)
         lp_flat = logsm.gather(-1, sel_target[:, None]).squeeze(-1)

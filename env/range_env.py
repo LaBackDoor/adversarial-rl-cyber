@@ -7,6 +7,7 @@ re-probed ONCE. Blue therefore cannot react to red within the same step.
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from agents.obs_encoder import HostView, Observation
@@ -127,13 +128,26 @@ class RangeEnv:
         info: dict = {"captures": []}
         results = {}
 
-        # 1. Execute both agents' commands against the same pre-step state.
+        # 1. Execute both agents' commands against the same pre-step state, CONCURRENTLY.
+        #    The paper's stated contribution over prior adversarial-RL work is that actions
+        #    happen concurrently rather than in alternating rounds. Running the executor in
+        #    dict order gave red its exploitation attempt before blue's same-step remediation
+        #    could run, which is exactly the turn-taking the paper argues against.
         te = time.perf_counter()
-        for agent, cmd in commands.items():
-            res = self.executor.run(agent, cmd)
-            results[agent] = res
+        if len(commands) > 1:
+            with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+                futures = {agent: pool.submit(self.executor.run, agent, cmd)
+                           for agent, cmd in commands.items()}
+                results = {agent: f.result() for agent, f in futures.items()}
+        else:
+            results = {agent: self.executor.run(agent, cmd)
+                       for agent, cmd in commands.items()}
+        for agent, res in results.items():
             info[agent] = {
-                "executed": res.allowed, "exit_code": res.exit_code,
+                # "executed" means the command ACTUALLY RAN. A syntactically invalid command
+                # is permitted by the filter but returns before execution with exit_code None.
+                "executed": res.allowed and res.exit_code is not None,
+                "allowed": res.allowed, "exit_code": res.exit_code,
                 "timed_out": res.timed_out, "is_recon": res.is_recon,
                 "valid": res.valid, "stdout": res.stdout[-1200:],
                 "stderr": res.stderr[-400:], "filter_rule": res.filter_rule,

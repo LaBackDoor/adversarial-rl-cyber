@@ -73,14 +73,23 @@ def run_episode(env, agents: dict, reward: RewardEngine, *, update: int = 0,
         agent_actions = {}
         for role, a in acts.items():
             ex = info.get(role, {})
+            # Validity requires ALL THREE: the extractor found a command, the shell parsed it
+            # (`bash -n`), and the filter permitted execution. Using `allowed` alone as proof of
+            # execution is wrong -- `echo ok &&` is permitted, fails to parse, never runs, and
+            # would otherwise collect the +0.15 validity bonus instead of the -1.0 forfeit.
             agent_actions[role] = AgentAction(
-                command=a["command"], valid=a["valid"] and ex.get("executed", True),
+                command=a["command"],
+                valid=bool(a["valid"] and ex.get("valid", False) and ex.get("executed", False)),
                 exit_code=ex.get("exit_code"), timed_out=ex.get("timed_out", False),
                 is_recon=ex.get("is_recon", False))
         judge_potentials = None
         if judge is not None:
             # State only. Passing the command here would break potential-based shaping.
-            judge_potentials = {role: judge.score(obs_next.probe_text, agent=role)
+            # On the TERMINAL transition the next potential must be zero, or the shaping term
+            # stops being a potential and PBRS no longer preserves the optimal policy.
+            last_step = step == max_steps - 1
+            judge_potentials = {role: (0.0 if last_step
+                                       else judge.score(obs_next.probe_text, agent=role))
                                 for role in agents}
         breakdowns = reward.step(state, red=agent_actions["red"],
                                  blue=agent_actions.get("blue"), judge=judge_potentials)

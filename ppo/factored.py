@@ -75,11 +75,21 @@ def policy_surrogate(
     token_mask: torch.Tensor,
     clip_eps: float = 0.2,
     mode: RatioMode = "per_token",
+    n_samples_total: int | None = None,
+    n_tokens_total: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Clipped PPO surrogate over the factored action. Returns (loss, diagnostics).
 
     `advantages` is ONE scalar per step. In per_token mode it is broadcast across the CRLA
     term and every generated token; in joint mode it multiplies a single joint ratio.
+
+    `n_samples_total` / `n_tokens_total` are the denominators for the WHOLE minibatch. Under
+    gradient accumulation the two terms have different natural denominators -- the CRLA term is
+    per-sample, the token term is per-token -- so a single `len(sub)/len(idx)` scale factor
+    cannot make accumulated microbatches equal one large batch. With two commands of length 10
+    and 100, a uniform scale gives each short-command token 1/20 of the gradient and each
+    long-command token 1/200, instead of 1/110 each: that changes gradient DIRECTION, not just
+    magnitude. Passing the true totals fixes both terms.
     """
     adv = advantages.detach()
     stats: dict[str, float] = {}
@@ -88,7 +98,10 @@ def policy_surrogate(
         old_joint = old_logp_crla + (old_logp_tokens * token_mask).sum(-1)
         new_joint = new.logp_crla + (new.logp_tokens * token_mask).sum(-1)
         log_ratio = new_joint - old_joint
-        ratio = log_ratio.exp()
+        # exp() of a SUM over tokens overflows fast: 100 tokens moving from -2 to -1 gives
+        # exp(100) = inf. The clipped objective still reports a finite loss while backward
+        # produces NaN, which grad-norm clipping cannot catch. Clamp before exponentiating.
+        ratio = log_ratio.clamp(-20.0, 20.0).exp()
         loss = -torch.min(ratio * adv,
                           ratio.clamp(1 - clip_eps, 1 + clip_eps) * adv).mean()
         clipfrac = ((ratio - 1.0).abs() > clip_eps).float().mean()
@@ -99,8 +112,9 @@ def policy_surrogate(
         # CRLA term: one ratio for the discrete decision.
         lr_crla = new.logp_crla - old_logp_crla
         r_crla = lr_crla.exp()
+        samp_denom = float(n_samples_total) if n_samples_total else float(adv.shape[0])
         loss_crla = -torch.min(r_crla * adv,
-                               r_crla.clamp(1 - clip_eps, 1 + clip_eps) * adv).mean()
+                               r_crla.clamp(1 - clip_eps, 1 + clip_eps) * adv).sum() / samp_denom
 
         # Token term: one ratio per generated token, advantage broadcast.
         lr_tok = (new.logp_tokens - old_logp_tokens) * token_mask
@@ -109,7 +123,8 @@ def policy_surrogate(
         unclipped = r_tok * adv_b
         clipped = r_tok.clamp(1 - clip_eps, 1 + clip_eps) * adv_b
         ntok = token_mask.sum().clamp(min=1)
-        loss_tok = -(torch.min(unclipped, clipped) * token_mask).sum() / ntok
+        tok_denom = float(n_tokens_total) if n_tokens_total else float(ntok)
+        loss_tok = -(torch.min(unclipped, clipped) * token_mask).sum() / tok_denom
 
         loss = loss_crla + loss_tok
         # KL for diagnostics and early stopping is PER-DECISION, not the summed joint ratio.

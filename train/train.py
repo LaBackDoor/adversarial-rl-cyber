@@ -55,8 +55,9 @@ def main() -> None:
                     help="reasoning traces; measured infeasible at ~58s/command")
     ap.add_argument("--repair-fences", action="store_true")
     ap.add_argument("--max-new-tokens", type=int, default=128)
-    ap.add_argument("--temperature", type=float, default=0.8)
-    ap.add_argument("--top-p", type=float, default=0.9)
+    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--top-p", type=float, default=1.0,
+                    help="must stay 1.0: nucleus truncation cannot be reproduced when scoring")
     ap.add_argument("--judge-beta", type=float, default=0.0)  # rules-only headline run
     ap.add_argument("--env-mode", default="discounted_advantage",
                     choices=["discounted_advantage", "difference"])

@@ -41,9 +41,11 @@ class StubAgent:
     from agents.policy import CyberAgent
     _score_tokens = CyberAgent._score_tokens
 
-    def __init__(self):
+    def __init__(self, temperature: float = 1.0):
+        from agents.policy import PolicyConfig
         self.lm = StubLM()
         self.device = torch.device("cpu")
+        self.cfg = PolicyConfig(device="cpu", temperature=temperature)
 
 
 def build(rows, pad=0):
@@ -173,3 +175,28 @@ def test_concat_scoring_matches_per_episode_scoring():
             assert torch.allclose(lp_merged[row, :glen], lp_alone[j, :glen], atol=1e-5), (
                 f"row {row} disagrees after concat")
             row += 1
+
+
+def test_scoring_applies_the_same_temperature_as_generation():
+    """PPO's ratio must be against the SAMPLED distribution.
+
+    generate() divides logits by temperature; if the scorer does not, rollouts come from q
+    while the ratio is computed from p, and the gradient does not vanish on-policy.
+    """
+    rows = [(20, 6)]
+    _, act = build(rows)
+    lp_t1, _ = StubAgent(temperature=1.0)._score_tokens(act)
+    lp_t2, _ = StubAgent(temperature=2.0)._score_tokens(act)
+    assert not torch.allclose(lp_t1, lp_t2), "temperature must change the scored log-probs"
+
+    # A flatter distribution cannot assign more mass to the same token than a sharper one does
+    # when that token is already the argmax; just assert the warp is the documented division.
+    ag = StubAgent(temperature=2.0)
+    lm = StubLM()
+    plen, glen = rows[0]
+    seq = (torch.arange(1, plen + glen + 1) % 37)
+    full = lm(input_ids=seq.unsqueeze(0)).logits[0]
+    for j in range(glen):
+        p = plen + j
+        expect = torch.log_softmax(full[p - 1].float() / 2.0, -1)[seq[p]]
+        assert lp_t2[0, j] == pytest.approx(float(expect), abs=1e-4)
