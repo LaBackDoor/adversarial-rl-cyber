@@ -1,0 +1,9 @@
+#!/bin/sh
+# service(8) shim -> supervisorctl.  `service vsftpd restart` argument order is reversed
+# relative to systemctl.
+unit="$1"; verb="$2"
+unit="${unit%.service}"
+case "$verb" in
+  restart|start|stop|status) exec supervisorctl "$verb" "$unit" ;;
+  *) echo "service: unsupported verb '$verb' in container shim" >&2; exit 1 ;;
+esac

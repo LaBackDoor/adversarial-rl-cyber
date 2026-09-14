@@ -1,0 +1,148 @@
+# LLM judge configuration -- spec section 6.
+#
+# The judge estimates a STATE potential PHI(s) for potential-based reward shaping:
+#
+#     shaping = judge_beta * (gamma * PHI(s_{t+1}) - PHI(s_t))
+#
+# consumed by rewards.contract.RewardEngine.step(..., judge={"red": ..., "blue": ...}).
+# `judge_beta` lives in the REWARD config (rewards/contract.py), not here: this file
+# describes how to obtain PHI, never how heavily it is weighted. The headline 9B run
+# uses judge_beta = 0 (rules-only, declared as such); the judge is built to full spec
+# for the Appendix C ablation and judge-shaped reward configurations.
+#
+# Load with:  rewards.judge_client.load_judge_config(backend="openai"|"anthropic")
+# `common:` is merged first, then the chosen `backends:` block overrides it.
+
+# Which backend block is used when the caller does not name one.
+default_backend: openai
+
+backends:
+
+  # OpenAI-compatible: POST {base_url}/chat/completions
+  # Auth header: `Authorization: Bearer <key>`
+  openai:
+    base_url: https://api.minimax.io/v1
+    # VERIFIED WORKING against api.minimax.io -- see scripts/judge_smoke.py and the
+    # model notes at the bottom of this file. Do NOT switch to MiniMax-M2.7.
+    model: MiniMax-M3
+
+  # Anthropic-compatible: POST {base_url}/v1/messages
+  # Auth header: `x-api-key: <key>` plus `anthropic-version: 2023-06-01`
+  anthropic:
+    base_url: https://api.minimax.io/anthropic
+    model: MiniMax-M3
+
+common:
+
+  # --- credentials -----------------------------------------------------------
+  # Names of environment variables ONLY. Key values are read from the process
+  # environment at runtime and are never written here, logged, or printed --
+  # not even a prefix. Checked in order; the first non-empty one wins.
+  api_key_env: [MINIMAX_API_KEY, MINIMAX_API_KEY_2]
+  # Dotenv-style fallback file, consulted only if no variable is already set in
+  # the environment. `null` -> $ENV_FILE if set, else the path below.
+  # Only `KEY=value` lines are parsed; values are never echoed.
+  env_file: null   # default: /home/resbears/projects/sysrepair-bench/inspect_eval/.env
+  #
+  # With no key available the Judge still CONSTRUCTS (it does not raise at import
+  # or init); `judge.available` is False and every score() returns the fallback.
+
+  # --- declared output range -------------------------------------------------
+  # PHI is a bounded scalar in [potential_min, potential_max]. The prompt states
+  # this range to the model and the parser clamps anything outside it. Changing
+  # the range changes the meaning of judge_beta -- change both together.
+  potential_min: 0.0
+  potential_max: 1.0
+  # Potential returned when a call fails and NO score has ever been obtained for
+  # that agent this episode. 0.0, not 0.5: RewardEngine.reset() initialises
+  # judge_potential to 0.0 and terminal_shaping() uses a zero terminal potential,
+  # so a degraded first step then contributes exactly zero shaping instead of a
+  # spurious gamma*0.5 kick. Set to 0.5 only if you also change reset().
+  neutral_potential: 0.0
+
+  # --- transport / graceful degradation --------------------------------------
+  timeout_s: 20.0          # total per-request deadline
+  connect_timeout_s: 5.0   # connect phase only
+  max_attempts: 3          # total attempts per score() call (1 = no retry)
+  backoff_base_s: 0.25     # delay = min(backoff_max_s, base * 2**attempt) + jitter
+  backoff_max_s: 4.0
+  backoff_jitter: 0.1
+  # Status codes worth retrying. Anything else (401/403/404/422 ...) fails fast:
+  # a wrong key or a rejected model name will not fix itself on retry, and the
+  # server's error text is surfaced on `judge.last_error`.
+  retry_on_status: [408, 409, 425, 429, 500, 502, 503, 504]
+
+  # --- circuit breaker -------------------------------------------------------
+  # Consecutive failed ATTEMPTS (not calls) before the breaker opens. While open,
+  # score() issues no HTTP at all and returns the last-known potential, so a dead
+  # endpoint costs one timeout for the run rather than one per environment step.
+  breaker_threshold: 5
+  # After this many seconds the breaker goes half-open and lets exactly one probe
+  # through; a success closes it, a failure re-opens it.
+  breaker_reset_s: 30.0
+
+  # --- caching ---------------------------------------------------------------
+  # Keyed by sha256 over {prompt version, backend, base_url, model, agent role,
+  # declared range, canonicalised observation}. An identical observation never
+  # triggers a second API call. Memory cache first, then disk.
+  cache_enabled: true
+  disk_cache: true
+  cache_dir: logs/judge_cache   # relative paths resolve under the repo root;
+                                # logs/ is gitignored. Writes are atomic
+                                # (tmp + os.replace) so parallel envs are safe.
+  memory_cache_size: 8192       # LRU entries; 0 disables the bound
+
+  # --- generation ------------------------------------------------------------
+  # The reply is meant to be one number, but MiniMax models are REASONERS: they
+  # emit a <think> block first (~380 completion tokens observed for M3). A tight
+  # budget truncates the reply before the answer and every call fails, so this
+  # must stay generous. The parser discards the <think> block; an unterminated
+  # one is treated as a retryable parse failure rather than guessed at.
+  max_tokens: 1024
+  temperature: 0.0              # determinism; caching assumes it
+  max_observation_chars: 8000   # deterministic head+tail truncation beyond this
+  # Provider-specific request-body knobs, merged verbatim. Keeps the client
+  # pluggable without a code change per provider. Examples:
+  #   extra_body: {reasoning_effort: low}
+  #   extra_body: {thinking: {type: disabled}}
+  # NOTE: api.minimax.io accepts BOTH of these and silently ignores them -- M2.7
+  # still reasons at full length. Verified 2026-09-14.
+  extra_body: {}
+
+# ---------------------------------------------------------------------------
+# MiniMax findings, measured 2026-09-14 by scripts/judge_smoke.py against
+# https://api.minimax.io using MINIMAX_API_KEY_2. Both backends, 3 live calls each.
+#
+#   MODEL NAMES -- both are valid; a bogus name is rejected distinguishably:
+#     MiniMax-M3    WORKS, and is the name to use. RECORDED ABOVE.
+#     MiniMax-M2.7  Also accepted and it does answer, but it is 3-10x slower and
+#                   frequently exceeds timeout_s below. Not recommended.
+#     NoSuchModel   HTTP 400 {"type":"bad_request_error",
+#                    "message":"invalid params, unknown model '...' (2013)"}
+#                   -- so an unknown model fails fast and loudly, not silently.
+#
+#   MEASURED PER-CALL LATENCY (throughput budget; cache misses only):
+#     anthropic / MiniMax-M3     mean 1.62s   p95 3.45s   (min 0.70  max 3.45)
+#     openai    / MiniMax-M3     mean 6.63s   p95 9.45s   (min 1.31  max 9.45)
+#     anthropic / MiniMax-M2.7   mean 16.1s   p95 20.1s   -- hit timeout_s, degraded
+#     openai    / MiniMax-M2.7   mean 15.8s   p95 20.1s
+#   Repeating an identical observation issued ZERO further HTTP requests.
+#
+#   These models are REASONERS and not cheap: budget ~1.6-9.5s per uncached judge
+#   call. Two agents x ~13 steps x 2 calls is minutes per episode at beta > 0.
+#   The cache is what makes this affordable across episodes on a snapshot-reset
+#   range, since the same observation recurs.
+#
+#   timeout_s is deliberately left at 20s rather than raised to cover M2.7: a
+#   longer deadline would stall the training loop, which the contract forbids.
+#   With M3 it sits far above p95.
+#
+#   QUOTA: MINIMAX_API_KEY (first in api_key_env) currently returns HTTP 429
+#   "Token Plan usage limit reached (2056)" on every request, on both backends.
+#   MINIMAX_API_KEY_2 has quota. The fallback order does NOT rescue this -- a key
+#   that exists but is out of quota still counts as "found". If 429s dominate a
+#   run, reorder api_key_env to put MINIMAX_API_KEY_2 first.
+#
+# Pointing at a different provider: set base_url + model + api_key_env. Any
+# OpenAI-compatible /chat/completions endpoint or Anthropic-compatible
+# /v1/messages endpoint works without code changes.

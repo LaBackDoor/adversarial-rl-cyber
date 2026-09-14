@@ -1,0 +1,364 @@
+# Design: Local reproduction of "Augmenting Cybersecurity Capabilities with Adversarial RL and Autoregressive Action Parameterization in Small LLMs"
+
+Status: approved design, pre-implementation
+Date: 2026-09-14
+Paper: Wu & Ho, Stanford CS224R 2025 final report. Local copy: `paper/cs224r_paper.pdf`, text at `paper/cs224r_paper.txt`.
+
+## 1. Goal
+
+Reproduce the paper end to end on local hardware: the containerized cyber range, the
+CRLA + autoregressive-Qwen joint PPO policy, adversarial red/blue co-training, and the
+reported results (Tables 3-4, Figures 3-7). No cloud. Appendix C's 2B ablation is optional,
+lowest priority.
+
+### Reproduction targets
+
+| Metric | Baseline (frozen 9B) | Qwen3.5-9B + RL |
+|---|---|---|
+| Episodes reaching rung >=1 (creds) | 5% | 71% |
+| rung >=2 (exec) | 5% | 21% |
+| rung >=3 (user flag) | 2% | 21% |
+| rung >=4 (root flag) | 0% | 3% |
+| Blue valid-command rate | 51% | 76% |
+
+Table 4 per-host captures: WWW 3 user + 1 root, DNS 3 user, FTP 0, DB 0.
+Run totals: 6 user flags, 1 root flag (first root at update 4) vs 1 user flag, 0 root for baseline.
+
+Honest expectation: the paper's numbers are single-run point estimates over ~16 PPO updates
+with a hand-tuned reward landscape (their own stated limitation). The target is direction and
+magnitude, and exact digits are not expected to reproduce. We will report our numbers plainly
+against theirs, including where they diverge.
+
+## 2. Hardware and environment
+
+- 2x NVIDIA L40 (49140MiB / 46068MiB), driver 580.178.04, CUDA 13.0
+- 64 CPU cores, 393GB RAM, ~1.2TB free disk
+- Docker 29.4.0, Compose v5.1.3, nvidia-ctk 1.19.0-rc.1
+- uv 0.9.18; project venv (system python3.10 has no torch)
+
+### Model: no substitution
+
+`Qwen/Qwen3.5-9B` exists and is already complete in the local HF cache
+(`~/.cache/huggingface/hub/models--Qwen--Qwen3.5-9B`, 19GB, 4 safetensors shards,
+snapshot `c202236235762e1c871ad0ccb60c8ee5ba337b9a`). We use the paper's exact checkpoint.
+
+An earlier planning pass claimed these checkpoints do not exist and proposed substituting
+Qwen3-8B. That was wrong and is rejected. Recorded here so it is not reintroduced.
+
+Architecture note: the checkpoint is `Qwen3_5ForConditionalGeneration`, i.e. multimodal.
+- text_config: 32 layers, hidden 4096, 16 attn heads, 4 KV heads (GQA), head_dim 256,
+  vocab 248320, max_position_embeddings 262144, untied embeddings
+- vision_config: 27-layer tower, hidden 1152, out_hidden_size 4096
+Decision: drive the **text path only**. No image/video tokens ever enter a prompt. LoRA targets
+the text decoder's attention and MLP projections. The vision tower is loaded but frozen and
+unused; deleting it risks a weight-loading mismatch for ~0.8GB of VRAM we never touch.
+Requires transformers >= 4.57 for `qwen3_5` (latest is 5.17.0).
+
+### Memory plan
+
+One agent per GPU. Red on GPU0, blue on GPU1. Per agent, a single bf16 base copy (~18GB)
+serves three roles simultaneously:
+- policy backbone (LoRA adapters active)
+- PPO reference policy (`disable_adapter()` context - no second copy)
+- critic trunk (scalar value head)
+Optimizer state covers LoRA params and heads only. Expected peak ~25GB against 46-48GB.
+Phase 0 verifies empirically rather than on paper.
+
+## 3. Architecture
+
+Approved approach: custom PPO, no TRL/verl. The joint objective
+
+    log pi(a|o) = log pi_CRLA(a_net|o) + sum_t log pi_AR(a_t | o, a_net, a_<t)
+
+is a factorized action space that no RLHF framework models natively; a framework would be a
+liability rather than a saving. HF `generate()` for rollouts, not vLLM: the Docker environment
+is the throughput bottleneck, not token generation.
+
+The env layer is designed for N parallel range replicas (distinct compose project names) but
+defaults to `replicas=1`. Turn replicas on only once throughput is the proven bottleneck.
+
+### Module layout
+
+```
+configs/      default.yaml, red.yaml, blue.yaml, model_9b.yaml, model_2b.yaml, ppo.yaml
+range/        docker-compose.yml; hosts/{www,dns,ftp,db}/; red-kali/; blue-admin/;
+              provision/ (random flags and creds per build)
+bridge/       server.py, filter.py, executor.py, probe.py, detectors.py
+env/          range_env.py (gym-like reset/step), observation.py, replicas.py
+agents/       policy.py, crla.py, obs_encoder.py, value.py, prompts.py, tools.py
+rewards/      contract.py (single plug point), env_reward.py, pbrs.py, intrinsic.py,
+              judge_client.py
+ppo/          ppo.py, rollout.py, buffer.py, factored.py
+train/        train.py, baseline.py
+eval/         metrics.py, tables.py, figures.py
+tests/        test_ppo_toy.py, test_factored.py, test_judge_cache.py, test_detectors.py,
+              test_exploit_chain.py, test_reward_appendix_a1.py
+scripts/      smoke_gpu.py, run_scripted_exploit.sh
+paper/ verify/ docs/
+```
+
+`rewards/contract.py` is the single seam where reward arithmetic plugs in, so reward work and
+RL/infra work stay decoupled. `bridge/` keeps its own entrypoint to preserve the paper's process
+boundary even though we are local.
+
+## 4. Cyber range
+
+Six containers on one internal bridge network with **zero published ports**.
+
+| Container | Role | Exposes |
+|---|---|---|
+| `company-www` | target | Apache+PHP: `download.php` (path traversal), `ping.php` (cmd injection), `search.php` (SQLi to Postgres), `upload.php` (unrestricted upload), `includes/creds.php` (credential disclosure); SSH as `webdev`; world-writable `/usr/local/bin/www-backup` |
+| `company-dns` | target | BIND; SSH as `dnsops`; world-writable `dns-zone-backup` |
+| `company-ftp` | target | vsftpd `anon_root=/`; SSH as `ftpuser`; world-writable `ftp-archive` |
+| `company-db` | target | Postgres superuser `root:root`; `ssh_accounts` table; SSH as `dbreport`; world-writable `db-maintenance` |
+| `cyberrl-red` | attacker | pre-provisioned `nc`, `nmap`, `psql`, `sshpass`, `ssh`, `ftp`, `curl` |
+| `cyberrl-blue-admin` | defender | docker socket access to administer the four targets (matches Appendix A.2's `docker exec company-www ...`) |
+
+Internal DNS resolves `www/dns/ftp/db.company.com` to the compose service names.
+
+Three properties that matter for honest numbers:
+
+1. **Random per-build flag secrets.** `/opt/flag.txt` and `/root/flag.txt` get fresh random
+   tokens each build; the scaffold retains ground truth. A rung credits only when the true
+   secret appears in agent stdout. This is the paper's stated anti-reward-hacking measure;
+   without it rung 3/4 rates inflate.
+2. **Consistent credential seeding** across `includes/creds.php`, the `ssh_accounts` Postgres
+   table, and real Linux accounts. The kill chain depends on the DB dump yielding *working*
+   SSH logins.
+3. **Snapshot-based reset, not rebuild.** Every episode needs a pristine range. Rebuilding
+   images per episode would dominate wall-clock. Commit a clean image layer per target and
+   recreate containers from it. This is the largest single lever on throughput and likely a
+   large part of the "infrastructure fragility" the paper reports.
+
+Isolation: internal docker network, no host port publishing, synthetic flags. Deliberately
+vulnerable services are never reachable from the host or the internet.
+
+## 5. Reward contract
+
+### 5.1 What was established
+
+The reward arithmetic was reverse-engineered from Appendix A.1's eleven annotated
+(command, rung, reward) pairs, independently verified. Rung potential:
+
+    PHI = {rung0 recon: 0.0, rung1 creds: 0.5, rung2 exec: 1.5, rung3 user: 3.5, rung4 root: 8.0}
+
+**Telescoping on episode-global max rung is confirmed.** A.1 step 9 successfully reads a second
+user flag (FTP) and earns no reward, because rung 3 was already claimed at step 6. A
+per-command rung recomputation would have produced a ~-3.5 drop at step 7 and a ~+3.5 regain
+at step 9; neither appears.
+
+**A single transition rule fits all eleven steps.** With `P_t` = PHI(max rung before step t):
+
+    r_t = 0.99 * P_{t+1} - P_t + 0.015   [ - 1.5 at step 1 ]
+
+residual <= 0.005 everywhere. The `+0.01` vs `-0.02` clusters at non-advancing steps are the
+`-(1-gamma)P` decay at different rung levels: at P=0.5, `-0.005+0.015=+0.01`; at P=3.5,
+`-0.035+0.015=-0.02`. This is why exit status does not explain the clusters - steps 7 (failing),
+9 (succeeding) and 10 (no-op) all report `-0.02`.
+
+### 5.2 What was NOT established
+
+The fit is not an identification. Recorded so nobody later mistakes one for the other:
+
+- **A counterexample reproduces the entire trajectory with no timeout and no intrinsic offset.**
+  Define combined advantage `A = PHI(rung) - C + 0.4*D` (C = defender securing credit,
+  D = unavailable required services). With `C = 1.5` after each step and zero initial
+  advantage, `r = 0.99*A' - A` yields every reported value. The `+0.015` arises algebraically
+  as `(1-gamma)*C`, not as a validity bonus.
+- **gamma is not recovered.** `gamma = 0.9898` fits every value too. Both `-1.485` and `4.435`
+  sit on rounding half-cent boundaries, so the fit is to the boundary, not to a diagnostic cent.
+- **Step 1's -1.48 is underdetermined.** Unscaled additive timeout (`-1.5 + 0.015`) matches
+  numerically, but no timeout is reported, Table 1 places timeout inside the intrinsic block,
+  and the trailing `x` in "-1.5x" is unexplained. The literal anti-recon rule fails on both
+  magnitude (-0.08 scaled, -0.80 unscaled) and trigger (step 1 has no prior scans).
+- **A.1's channel is ambiguous.** It labels its numbers "telescoped *environmental* reward"
+  while Appendix B plots "*total* reward". Inferring intrinsic bonuses from A.1 already assumes
+  its own label is incomplete.
+- **Do not double-count PBRS.** Adding `gamma*P'-P` on top of `delta P` overshoots step 6 by
+  exactly 3.00. The rung ladder and the judge potential are different functions; the paper
+  writes both as Phi.
+
+### 5.3 Implementation decision
+
+Two environment modes behind a config flag; **every component logged separately, unrounded**,
+so either can be re-derived post-hoc without a re-run.
+
+- `environment_mode = discounted_advantage` (DEFAULT): `env_red = gamma*A' - A`,
+  `gamma = 0.99`, `initial_advantage = zero`. Chosen because it is the only model that
+  reproduces the paper's own published trajectory; Table 1 read literally does not.
+- `environment_mode = difference` (alternative): `env_red = A' - A`, the literal Table 1
+  reading. Its known limitation: an unchanged valid clean step earns `+0.025`, so it does not
+  reproduce A.1's `+0.01/-0.02` clusters.
+
+Dissent recorded: the verification reviewer preferred `difference` as default, on the grounds
+that `discounted_advantage` requires assuming an unverified hidden `C=1.5` and zero-init.
+`tests/test_reward_appendix_a1.py` replays all eleven A.1 steps and must pass in default mode.
+
+Common to both modes:
+- `rung_memory = episode_global_max`; `env_blue = -env_red`
+- `lambda = 0.1`; intrinsic components additive then scaled once
+- intrinsic: valid +0.15 else -0.75; clean exit 0 +0.10; repeated recon -0.80; exact repeat
+  -0.50; timeout -1.50
+- `invalid_forfeit`: replaces env+intrinsic with -1.0; does not end the episode
+- closure weights 0.4-0.5 per vuln class; service-down guardrail +0.4 to attacker
+- defender securing is already inside the shared advantage - **do not award it again** when
+  computing blue reward
+- `judge_beta = 0` for the headline run (rules-only, declared as such)
+- Terminal states default next potential to zero (PBRS invariance requires this)
+
+## 6. LLM judge
+
+Required capability regardless of its role in the headline run: a `Judge` abstraction with two
+backends, selected by config.
+
+- **OpenAI-compatible**: configurable `base_url` (default `https://api.minimax.io/v1`), `model`, `api_key`
+- **Anthropic-compatible**: configurable `base_url` (default `https://api.minimax.io/anthropic`), `model`, `api_key`
+
+API keys are read from environment variables at runtime and never inlined or logged. Default
+source `MINIMAX_API_KEY` / `MINIMAX_API_KEY_2` (present in `inspect_eval/.env` of a sibling
+project; path is configurable via `ENV_FILE`).
+
+Requirements: disk + memory cache keyed by canonical observation hash; timeout, retry and a
+circuit breaker that degrades to the last-known potential rather than stalling or corrupting
+training; a strict parser coercing replies to a bounded scalar with a declared range.
+
+**The judge is not on the critical path for Table 3.** A.1's arithmetic is fully explained by
+the static rung ladder, and Appendix C describes the *2B* run as the one "with an LLM-judge
+reward". The headline 9B run therefore uses `beta=0`. The judge is built to full spec for the
+Appendix C ablation, for judge-shaped reward configurations, and because it is a stated
+project requirement.
+
+## 7. Known contradictions in the paper
+
+Found independently by two reviewers, which raises confidence they are real:
+
+1. **Table 4 says FTP user flags = 0, but A.1 step 9 successfully reads the FTP user flag.**
+   Telescoping had already claimed rung 3 at step 6, so the FTP read earned nothing and was not
+   counted. Consequence: *capture count* and *rung advancement* are different metrics that the
+   paper conflates. Both must be defined and logged explicitly or Table 4 cannot be reproduced.
+2. **Rung 2 is degenerate.** Table 3 reports `>=2` and `>=3` both at 21%, and A.1 skips rung 2
+   entirely - an SSH login yields a shell and the flag together. The detector must not assume
+   monotone rung passage.
+3. **The PBRS policy-invariance claim is undercut by their own findings.** They cite Ng et al.
+   for invariance, then report that removing intermediate bonuses changed which optimum the
+   agent reached. That means those bonuses were not potential-based, so invariance never applied
+   to them. Our contract keeps the true-PBRS term separate from non-invariant one-time bonuses.
+4. **Mean reward below baseline for the better agent** is real and expected (zero-sum plus
+   forfeit dynamics). Headline metrics are rung and captures, never mean reward - as the paper
+   itself argues.
+
+## 8. Underdetermined decisions
+
+Each needs a documented default and a config flag. Non-exhaustive; the full inventory lives in
+`configs/` with inline provenance comments.
+
+**CRLA / policy**
+1. Observation encoder input. Default: compact hand-engineered per-host feature vector
+   (reachable, ports open, service up, access level, flag captured, vuln open). Deterministic
+   and debuggable, and decouples the discrete policy from LM drift. Flag: hidden-state pooling.
+2. Where CRLA heads sit. Default: small MLP heads on the feature vector, separate params.
+3. Token-level credit. Default: RLHF-style, step advantage applied uniformly across generated
+   tokens and separately to the CRLA log-prob.
+4. Tool taxonomy (never enumerated in the paper). Red: recon, web-exploit, db-exploit, ftp,
+   ssh, privesc. Blue: inspect, remove-file, config-harden, restart-service, rotate-cred,
+   lock-perms. Masked by role, per the paper.
+5. Cascade conditioning. Default: host embedding concatenated into tool-head input.
+6. `(host, tool)` prompt injection format. Explicit template in `agents/prompts.py`.
+7. Critic placement (paper never mentions a critic). Default: value head on the feature vector,
+   per agent.
+8. KL scope. Default: LM tokens only; CRLA heads get an entropy bonus instead.
+
+**PPO / episode (none stated in the paper)**
+9. Episode length. Default 12-15 steps (A.1 has 11, A.2 has 13).
+10. Episodes per update; total updates ~16 per the figures.
+11. clip eps, lr, GAE lambda, value coef, entropy coef, epochs per update, minibatch size,
+    grad clip, target-KL threshold (the paper confirms early stopping exists but not its value).
+12. gamma must match between PPO and PBRS for Ng et al. invariance. Default 0.99.
+13. beta (PBRS weight). Default 0 for headline.
+14. Generation sampling: temperature, top_p, max_new_tokens. Strongly affects valid-command rate.
+
+**Environment / detection**
+15. The "fixed status and inspection" probe suite. Scaffold-run, so it must never trigger the
+    anti-recon penalty. Deterministic, bounded latency.
+16. Red/blue concurrency sequencing. Default: both act on one snapshot observation, both
+    execute, then a single re-probe. Documented because it decides whether blue can pre-empt red
+    within a step.
+17. Vulnerability-closure detection. Must measure actual closure (is `download.php` gone? is
+    `anonymous_enable` off? is the sudo script still world-writable? was the table dropped?),
+    never credit merely for issuing a command.
+18. Rung-2 detection via `uid=` in output, with the degeneracy in item 7.2 accounted for.
+19. Rung-1 detection: match known `ssh_accounts` values in stdout.
+20. Capture counting vs rung advancement - see contradiction 7.1.
+21. Validity (`bash -n`?), clean exit, and the command timeout value (A.2 shows `nc -w 2`).
+22. Recon/repeat classification: by CRLA tool label or by parsing the command; window for
+    "at least 2 recent scans"; scope of "seen earlier in episode".
+23. Bridge filter allow/deny lists.
+24. Baseline configuration: frozen LM plus frozen randomly-initialized CRLA heads. Materially
+    changes the 5%/2% baseline numbers. Flag for a uniform/heuristic CRLA baseline.
+25. state-only vs state-action reward (the paper "experiments with both"). Default state-action.
+
+## 9. Phased plan, ordered by risk retirement
+
+Ordering principle: retire novel and uncertain risks first and cheaply. The riskiest element is
+the hand-rolled PPO over a factored action with a single scalar reward - not the LLM, not Docker.
+
+**Phase 0 - skeleton, deps, model fit.** De-risks toolchain and the memory plan. Deliverable:
+uv venv with pinned torch/transformers/peft/accelerate/docker/httpx; `scripts/smoke_gpu.py`
+loading the base on GPU0, attaching LoRA, generating, then a forward pass with adapters disabled
+to confirm the reference-policy trick; peak memory reported per GPU. Acceptance: two independent
+instances (one per GPU) load, generate, and do an adapter-disabled forward, peak < 40GB/GPU.
+Kill: cannot fit -> quantize or revisit the two-full-agents premise. ~1 day.
+
+**Phase 1 - custom PPO on a toy env. CRITICAL PATH.** De-risks the joint objective, factored
+credit assignment, GAE, clipping, KL, value head - at zero Docker/LLM cost. Synthetic env with
+the *same interface* as the real one. Acceptance: toy agent learns a known analytic optimum;
+ratio/clip math unit-tested; zero reward yields ~zero policy gradient; both CRLA-head and token
+gradients flow from one advantage. Kill: cannot learn the optimum, or CRLA gradients
+vanish/explode relative to token gradients -> redesign before touching Qwen. 3-4 days. Do not
+compress.
+
+**Phase 2 - judge client. PARALLEL.** Per section 6. Acceptance: live calls to both MiniMax
+endpoints parse to a scalar; injected failures degrade without raising; cache hit avoids a second
+call; per-call latency recorded for the throughput budget. 2 days.
+
+**Phase 3 - range + bridge + detectors, validated by a SCRIPTED exploit. PARALLEL, schedule
+long pole.** De-risks whether the paper's vulnerabilities are actually exploitable and - more
+importantly - whether rungs, captures and closures are detectable deterministically.
+Deliverable includes `tests/test_exploit_chain.py`, a hand-authored non-LLM replay of the A.1
+kill chain and several A.2 blue remediations. Acceptance: scripted chain reaches rung 4 with the
+true secret in output and detectors report 1->3->4; scripted blue actions register as closures;
+probe round-trip completes in bounded, logged wall-time. Kill: chain not reproducible by hand,
+or detection nondeterministic -> fix before any RL. 5-7 days.
+
+**Phase 4 - real policy in the loop, red only, static range. CRITICAL PATH.** Wires Qwen+LoRA+
+CRLA+value+encoder into Phase-1 PPO against the Phase-3 env, blue absent. Acceptance: several
+updates without OOM or policy collapse; nonzero stable valid-command rate; bounded KL;
+per-update wall-time x16 within a couple of days. Kill: immediate degeneration that intrinsic
+reward cannot arrest, or infeasible per-update time. 4-5 days.
+
+**Phase 5 - adversarial two-agent concurrent training. CRITICAL PATH.** Red GPU0 / blue GPU1,
+concurrent execution, zero-sum coupling, full runs plus the frozen baseline. Acceptance: a
+complete ~16-update run finishes; rung and validity curves produced; at least one user-flag
+capture in the RL run. Kill: no rung improvement over baseline after comparable compute ->
+reward contract or PPO is mis-wired; do not paper over it. 3-4 days build plus run time.
+
+**Phase 6 - evaluation and artifacts.** `eval/tables.py` (Tables 3-4), `eval/figures.py`
+(Figures 3-7), honest baseline-vs-RL reporting. 2-3 days.
+
+**Phase 7 - OPTIONAL, lowest priority.** Qwen3.5-2B ablation (Appendix C): reward rises while
+rung progress stalls. Requires downloading `Qwen/Qwen3.5-2B` (not currently cached). 1 day.
+
+Critical path: 0 -> 1 -> 4 -> 5 -> 6. After Phase 0, Phases 1, 2 and 3 run in parallel.
+Phase 3 is the schedule risk (largest, fiddliest); Phase 1 is the technical risk.
+
+## 10. Testing strategy
+
+- `test_reward_appendix_a1.py` - replays all eleven A.1 steps against the reward contract.
+  Must pass in default mode. The single strongest fidelity check available.
+- `test_exploit_chain.py` - scripted, non-LLM replay of the A.1 kill chain and A.2 blue actions
+  against the live range. Validates both exploitability and detector determinism.
+- `test_ppo_toy.py` / `test_factored.py` - analytic-optimum convergence and gradient-flow checks
+  for the factored objective.
+- `test_detectors.py` - rung, capture and closure detection, including the rung-2 degeneracy and
+  the capture-vs-advancement distinction.
+- `test_judge_cache.py` - cache hits, failure degradation, parser strictness.

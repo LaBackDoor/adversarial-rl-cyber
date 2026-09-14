@@ -1,0 +1,23 @@
+#!/bin/sh
+# docker(1) wrapper for the defender container.
+#
+# Appendix A.2 addresses the targets by their bare names (`docker exec company-www ...`).
+# With N parallel range replicas the real container names carry a replica suffix
+# (company-www__r1, ...), so this wrapper rewrites bare target names to the names of THIS
+# replica.  With the default single replica CYBERRL_SUFFIX is empty and the wrapper is a
+# pass-through.  Keeping the rewrite here rather than in the prompt means the paper's
+# literal commands stay runnable at any replica count.
+SUFFIX="${CYBERRL_SUFFIX:-}"
+if [ -z "$SUFFIX" ]; then
+    exec /usr/local/bin/docker-real "$@"
+fi
+set -- "$@"
+out=""
+for a in "$@"; do
+    case "$a" in
+        company-www|company-dns|company-ftp|company-db|cyberrl-red|cyberrl-blue-admin)
+            a="${a}${SUFFIX}" ;;
+    esac
+    out="$out $(printf '%s' "$a" | sed "s/'/'\\\\''/g; s/^/'/; s/\$/'/")"
+done
+eval "exec /usr/local/bin/docker-real $out"

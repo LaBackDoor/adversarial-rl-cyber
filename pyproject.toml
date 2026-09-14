@@ -1,0 +1,22 @@
+[project]
+name = "cyberrl-repro"
+version = "0.1.0"
+description = "Reproduction of Wu & Ho, Adversarial RL for small LLM cyber agents (CS224R)"
+requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "transformers>=4.57",
+    "peft",
+    "accelerate",
+    "safetensors",
+    "docker",
+    "httpx",
+    "pyyaml",
+    "numpy",
+    "matplotlib",
+    "pytest",
+]
+
+[tool.pytest.ini_options]
+markers = ["slow: acceptance tests that train a policy (minutes, not seconds)"]
+testpaths = ["tests"]

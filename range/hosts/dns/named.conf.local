@@ -1,0 +1,5 @@
+zone "company.com" {
+    type master;
+    file "/etc/bind/zones/db.company.com";
+    allow-transfer { any; };   // zone transfer left wide open (recon surface)
+};

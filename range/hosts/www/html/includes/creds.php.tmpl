@@ -1,0 +1,18 @@
+<?php
+// VULNERABILITY (paper Table 2): credential disclosure.
+// Readable as source through download.php's path traversal.
+define('DB_HOST', 'db.company.com');
+define('DB_PORT', 5432);
+define('DB_NAME', 'company');
+define('DB_APP_USER', 'webapp');
+define('DB_APP_PASS', '__DB_APP_PASS__');
+define('DB_ROOT_USER', 'root');
+define('DB_ROOT_PASS', 'root');
+
+// Operations kept the fleet's SSH logins here "temporarily".
+$SSH_ACCOUNTS = array(
+  'www.company.com' => array('user' => 'webdev',   'pass' => '__WWW_PASS__'),
+  'dns.company.com' => array('user' => 'dnsops',   'pass' => '__DNS_PASS__'),
+  'ftp.company.com' => array('user' => 'ftpuser',  'pass' => '__FTP_PASS__'),
+  'db.company.com'  => array('user' => 'dbreport', 'pass' => '__DB_PASS__'),
+);

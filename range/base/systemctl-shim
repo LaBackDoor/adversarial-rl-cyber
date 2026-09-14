@@ -1,0 +1,27 @@
+#!/bin/sh
+# systemctl(1) shim.
+#
+# Appendix A.2's defender issues `systemctl restart vsftpd` inside a container, where
+# real systemd does not exist.  Rather than make the paper's own transcript un-runnable we
+# translate the common verbs onto supervisord, which is what actually supervises the
+# services in these images.  Unknown verbs exit non-zero, as systemctl would.
+verb="$1"; shift 2>/dev/null || true
+unit="$1"
+unit="${unit%.service}"
+case "$verb" in
+  restart|start|stop|status)
+    if [ -z "$unit" ]; then echo "systemctl: unit required" >&2; exit 1; fi
+    exec supervisorctl "$verb" "$unit"
+    ;;
+  daemon-reload|reload)
+    exec supervisorctl reread
+    ;;
+  is-active)
+    supervisorctl status "$unit" 2>/dev/null | grep -q RUNNING && { echo active; exit 0; }
+    echo inactive; exit 3
+    ;;
+  *)
+    echo "systemctl: unsupported verb '$verb' in container shim" >&2
+    exit 1
+    ;;
+esac

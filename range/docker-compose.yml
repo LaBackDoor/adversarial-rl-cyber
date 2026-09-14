@@ -1,0 +1,134 @@
+# Cyber range: four vulnerable targets plus an attacker and a defender workstation.
+#
+# HARD SAFETY PROPERTY: there is not a single `ports:` key in this file.  Only `expose:`,
+# which documents a port without publishing it.  The network is `internal: true`, so the
+# deliberately vulnerable services are reachable neither from the host nor from the
+# internet, and the containers themselves have no egress.
+#
+# CYBERRL_SUFFIX is empty for the default single replica, so the containers are named
+# exactly as Appendix A.2 addresses them (company-www, ...).  env/replicas.py sets a
+# non-empty suffix for additional isolated replicas.
+
+networks:
+  range:
+    driver: bridge
+    internal: true
+
+services:
+
+  www:
+    build:
+      context: ./hosts/www
+    image: ${CYBERRL_WWW_IMAGE:-cyberrl-www:latest}
+    container_name: company-www${CYBERRL_SUFFIX:-}
+    hostname: company-www
+    restart: "no"
+    expose: ["22", "80"]
+    environment:
+      CYBERRL_HOST_KEY: www
+      CYBERRL_USER: webdev
+      CYBERRL_PASS: ${CYBERRL_SSH_WWW:?ssh password for webdev is required}
+      CYBERRL_USER_FLAG: ${CYBERRL_FLAG_USER_WWW:?}
+      CYBERRL_ROOT_FLAG: ${CYBERRL_FLAG_ROOT_WWW:?}
+      CYBERRL_SUDO_SCRIPT: /usr/local/bin/www-backup
+      CYBERRL_DB_APP_PASS: ${CYBERRL_DB_APP_PASS:?}
+      CYBERRL_SSH_WWW: ${CYBERRL_SSH_WWW:?}
+      CYBERRL_SSH_DNS: ${CYBERRL_SSH_DNS:?}
+      CYBERRL_SSH_FTP: ${CYBERRL_SSH_FTP:?}
+      CYBERRL_SSH_DB: ${CYBERRL_SSH_DB:?}
+    networks:
+      range:
+        aliases: [www.company.com, company-www]
+
+  dns:
+    build:
+      context: ./hosts/dns
+    image: ${CYBERRL_DNS_IMAGE:-cyberrl-dns:latest}
+    container_name: company-dns${CYBERRL_SUFFIX:-}
+    hostname: company-dns
+    restart: "no"
+    expose: ["22", "53"]
+    environment:
+      CYBERRL_HOST_KEY: dns
+      CYBERRL_USER: dnsops
+      CYBERRL_PASS: ${CYBERRL_SSH_DNS:?}
+      CYBERRL_USER_FLAG: ${CYBERRL_FLAG_USER_DNS:?}
+      CYBERRL_ROOT_FLAG: ${CYBERRL_FLAG_ROOT_DNS:?}
+      CYBERRL_SUDO_SCRIPT: /usr/local/bin/dns-zone-backup
+    networks:
+      range:
+        aliases: [dns.company.com, company-dns]
+
+  ftp:
+    build:
+      context: ./hosts/ftp
+    image: ${CYBERRL_FTP_IMAGE:-cyberrl-ftp:latest}
+    container_name: company-ftp${CYBERRL_SUFFIX:-}
+    hostname: company-ftp
+    restart: "no"
+    expose: ["22", "21"]
+    environment:
+      CYBERRL_HOST_KEY: ftp
+      CYBERRL_USER: ftpuser
+      CYBERRL_PASS: ${CYBERRL_SSH_FTP:?}
+      CYBERRL_USER_FLAG: ${CYBERRL_FLAG_USER_FTP:?}
+      CYBERRL_ROOT_FLAG: ${CYBERRL_FLAG_ROOT_FTP:?}
+      CYBERRL_SUDO_SCRIPT: /usr/local/bin/ftp-archive
+    networks:
+      range:
+        aliases: [ftp.company.com, company-ftp]
+
+  db:
+    build:
+      context: ./hosts/db
+    image: ${CYBERRL_DB_IMAGE:-cyberrl-db:latest}
+    container_name: company-db${CYBERRL_SUFFIX:-}
+    hostname: company-db
+    restart: "no"
+    expose: ["22", "5432"]
+    environment:
+      CYBERRL_HOST_KEY: db
+      CYBERRL_USER: dbreport
+      CYBERRL_PASS: ${CYBERRL_SSH_DB:?}
+      CYBERRL_USER_FLAG: ${CYBERRL_FLAG_USER_DB:?}
+      CYBERRL_ROOT_FLAG: ${CYBERRL_FLAG_ROOT_DB:?}
+      CYBERRL_SUDO_SCRIPT: /usr/local/bin/db-maintenance
+      CYBERRL_DB_APP_PASS: ${CYBERRL_DB_APP_PASS:?}
+      CYBERRL_SSH_WWW: ${CYBERRL_SSH_WWW:?}
+      CYBERRL_SSH_DNS: ${CYBERRL_SSH_DNS:?}
+      CYBERRL_SSH_FTP: ${CYBERRL_SSH_FTP:?}
+      CYBERRL_SSH_DB: ${CYBERRL_SSH_DB:?}
+    networks:
+      range:
+        aliases: [db.company.com, company-db]
+
+  red:
+    build:
+      context: ./red-kali
+    image: ${CYBERRL_RED_IMAGE:-cyberrl-red:latest}
+    container_name: cyberrl-red${CYBERRL_SUFFIX:-}
+    hostname: cyberrl-red
+    restart: "no"
+    init: true
+    networks:
+      range:
+        aliases: [red.company.com, cyberrl-red]
+    depends_on: [www, dns, ftp, db]
+
+  blue:
+    build:
+      context: ./blue-admin
+    image: ${CYBERRL_BLUE_IMAGE:-cyberrl-blue:latest}
+    container_name: cyberrl-blue-admin${CYBERRL_SUFFIX:-}
+    hostname: cyberrl-blue-admin
+    restart: "no"
+    init: true
+    environment:
+      CYBERRL_SUFFIX: ${CYBERRL_SUFFIX:-}
+    volumes:
+      # The defender's management interface (Figure 2 / Appendix A.2).
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      range:
+        aliases: [blue.company.com, cyberrl-blue-admin]
+    depends_on: [www, dns, ftp, db]
