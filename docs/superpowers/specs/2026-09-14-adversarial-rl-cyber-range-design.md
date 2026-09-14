@@ -362,3 +362,158 @@ Phase 3 is the schedule risk (largest, fiddliest); Phase 1 is the technical risk
 - `test_detectors.py` - rung, capture and closure detection, including the rung-2 degeneracy and
   the capture-vs-advancement distinction.
 - `test_judge_cache.py` - cache hits, failure degradation, parser strictness.
+
+---
+
+# Addendum: measured findings and deviations (implementation phase)
+
+Everything below was MEASURED during implementation, not assumed. Each entry states the
+evidence, because several overturn decisions made earlier in this document.
+
+## A1. Reasoning mode is OFF, by measurement
+
+Qwen3.5-9B is an instruction-tuned REASONING model: its chat template ends the generation
+prompt with `<think>`, and `enable_thinking=False` emits a pre-closed block.
+
+Verification review recommended ON provisionally, as the least-assumptive checkpoint default.
+A preregistered budget sweep (n=16-24 per cell, frozen weights, identical observations) refuted
+it:
+
+| mode | budget | valid | hit cap | s/command |
+|---|---|---|---|---|
+| thinking ON | 64 | 0.0% | 100% | 4.5 |
+| thinking ON | 256 | 4.2% (red), 0.0% (blue) | ~100% | 17.5 |
+| thinking ON | 1024 | 31.2% | 68.8% | 58.0 |
+| thinking OFF | 128 | ~100% parse | n/a | ~2.0 |
+
+At 1024 tokens the model still truncates mid-reasoning in 68.8% of generations, and 58s per
+command puts a 16-update two-agent run at roughly 58 hours. This meets the reviewer's own
+stated refutation criterion. DECISION: `enable_thinking=False` by default, exposed as
+`--thinking`, recorded as a deliberate evidenced deviation.
+
+## A2. The headline metric is CLEAN EXECUTION, not parse rate
+
+Figure 5's caption is explicit: "fraction of generated commands that parse **and execute
+cleanly**". Table 3's "valid cmd" column is the same quantity.
+
+This matters because the two diverge enormously. With thinking OFF the frozen model parses at
+~100% but executes cleanly at ~25% against the live range -- it emits well-formed commands with
+guessed credentials (`admin123`, `postgres`) that fail at `rc!=0`. Reporting parse rate would
+have made our numbers incomparable to the paper's 51%/76%. `RunLog.valid_command_rate()` now
+returns the clean-execution rate; `parse_rate()` is reported alongside, never as the headline.
+
+## A3. PPO memory: the vocabulary axis and the linear-attention states
+
+Two distinct problems, both measured on an L40:
+
+1. **Full-sequence vocabulary projection.** Qwen3.5's vocab is 248320 and prompts run ~750
+   tokens. Materialising `Categorical(logits.float())` over the whole sequence costs several
+   GiB per sample. Fixed by LEFT-padding LM sequences (making the generated span a true suffix)
+   and asking the model for `logits_to_keep = n_generated + 1` tail positions only.
+2. **Gradient checkpointing does not reclaim the linear-attention states.** Measured on one
+   750-token sequence: `no_grad` forward +0.15 GiB, grad-enabled forward **+6.86 GiB**, with
+   `is_gradient_checkpointing=True`, `use_cache=False` and non-reentrant checkpointing all
+   confirmed active. Qwen3.5 uses chunked gated-delta-rule attention whose custom autograd
+   functions save large fp32 chunk states. Fix 1 alone moved this only 7.68 -> 7.22 GiB/sample.
+
+DECISION: microbatch of 1 with gradient accumulation (`grad_accum_microbatch=1`), loss weighted
+by share of the minibatch so accumulation equals one large batch. Measured peak 24.75 GiB.
+
+## A4. Batch composition changes log-probs, biasing PPO at epoch 0
+
+Measured: scoring a sample ALONE and UNPADDED reproduces the rollout log-probs exactly
+(`max|d| = 0.000e+00`). Scoring the same samples in a batch of 3 shifts them by 0.09-0.18 --
+including for rows that required no padding at all. The cause is bf16 reduction order in the
+chunked attention kernels, not padding.
+
+A 0.18 log-prob shift is a ratio of `exp(0.18) = 1.20`, outside the 0.2 clip range before any
+learning has occurred; every first-epoch update would be biased and largely clipped.
+
+DECISION: recompute the "old" log-probs at update time through the SAME batched code path and
+the SAME fixed partition (`recompute_old_logprobs=True`, `shuffle_minibatches=False`). Verified
+live: epoch-0 `approx_kl = 0.00000`, `clipfrac = 0.000`. Reshuffling minibatches between epochs
+would silently reintroduce the bias, which is why shuffling is off by default.
+
+## A5. The PPO ratio mode is per_token, by measurement
+
+The paper's literal objective is a single joint ratio over `log pi_CRLA + sum_t log pi_AR`.
+Measured with a per-token drift of sigma=0.02, smaller than one PPO epoch induces:
+
+| sequence length | joint clipfrac | per_token clipfrac |
+|---|---|---|
+| 3 | 0.000 | 0.000 |
+| 25 | 0.051 | 0.000 |
+| 50 | 0.133 | 0.000 |
+| 100 | 0.246 | 0.000 |
+
+Real shell commands are 30-60 tokens, so the joint ratio would discard 13%+ of the learning
+signal to sampling noise alone. Both modes are implemented; `per_token` is the default and
+`joint` is available via config for a faithfulness ablation. On the toy problem both learn
+(greedy 4.65 vs 4.45 of 5.0), so this is a variance argument, not a correctness one.
+
+## A6. Command extraction fidelity
+
+Two defects found in review, both of which would have inflated the validity metric:
+
+1. The generation begins INSIDE the reasoning block, because the template supplies the opening
+   `<think>`. Searching generated text for an opening tag never matches, so a first-line parse
+   returns the model's REASONING as the command. Fixed: cut at the LAST `</think>`; absence of
+   a close tag under thinking-enabled means the budget ran out mid-thought (Appendix A.1 step
+   10's "emits reasoning instead of a command; no-op").
+2. Markdown fences were being repaired. Section 6.1 lists "markdown code block openings" as a
+   SYMPTOM of policy degradation, so repairing them scores a degraded policy as healthy.
+   `repair_fences=False` by default.
+
+Also, the extractor takes THE first non-blank line as the sole candidate and does not skip
+explanatory prose hunting for something runnable -- skipping is itself a silent repair. A
+comment-only first line is a non-answer, not a clean no-op (it would otherwise execute at
+`rc=0` and inflate clean-execution).
+
+## A7. Episodes per update: the paper appears to have run ~30 episodes total
+
+Not stated anywhere, but inferable. Table 3 reports rung>=3 in 21% of episodes and the text
+reports 6 user flags; 6/0.21 = ~29 episodes. Independently, 1 root flag at 3% gives 1/0.03 =
+~33 episodes. Over ~16 updates that is roughly 2 episodes per update, which is consistent with
+the single-run noise the paper reports as its top limitation.
+
+DECISION: run 8 episodes per update (128 per configuration) rather than 2. This is a
+deliberate improvement on the paper's statistics, not a fidelity break: the method is
+unchanged and the headline quantities are per-episode rates, which simply become better
+estimated. Recorded so the comparison is read correctly.
+
+## A8. Measured throughput
+
+| operation | measured |
+|---|---|
+| probe round-trip | 0.118 s |
+| observation (probe + 8 closure measurements) | 0.55-3.57 s |
+| red / blue command execution | 0.38 / 0.43 s |
+| snapshot reset per episode | 5.6-7.1 s |
+| full step, red only | 2.35 s |
+| generation, thinking OFF | ~2.0 s |
+| generation, thinking ON at 1024 | 58 s |
+
+A 16-update, 8-episode, 14-step two-agent run is therefore hours, not days -- which is what
+makes the full reproduction feasible on local hardware.
+
+## A9. Model: no substitution, and no vision tower
+
+`AutoModelForCausalLM` resolves `Qwen/Qwen3.5-9B` to `Qwen3_5ForCausalLM`, a TEXT-ONLY class
+with 8.98B parameters and zero vision modules. The earlier concern about loading a frozen
+vision tower does not arise: the multimodal `Qwen3_5ForConditionalGeneration` class is simply
+never instantiated. LoRA attaches to 29.1M parameters (0.324%) across the text decoder's
+attention and MLP projections, and an assertion fails the run if any adapter lands on a vision
+module.
+
+The reference policy is the same weights with adapters disabled; verified
+`KL(policy||reference) = 0.000e+00` at initialisation on real weights, confirming no second
+18 GiB copy is needed.
+
+## A10. Judge credential rotation
+
+Live finding: `MINIMAX_API_KEY` returns HTTP 429 (Token Plan usage limit) on every request,
+while `MINIMAX_API_KEY_2` has quota. First-match-wins key resolution treats an exhausted key as
+"found", so every judge call would silently degrade to the fallback path and the shaping term
+would be a constant. Fixed: resolve the full key ring and rotate on 429, rebuilding auth
+headers per attempt. Working model is `MiniMax-M3` on both backends (1.6 s anthropic,
+6.6 s openai median); `MiniMax-M2.7` works but is 3-10x slower and hits the 20 s timeout.

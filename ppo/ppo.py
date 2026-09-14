@@ -29,6 +29,7 @@ class PPOConfig:
     kl_coef: float = 0.0              # optional explicit KL-to-reference penalty on LM tokens
     max_grad_norm: float = 1.0
     target_kl: float | None = 0.02    # paper confirms early stopping exists, not its value
+    log_reference_kl: bool = True     # Figure 7's "mean KL to the reference policy"
     ratio_mode: RatioMode = "per_token"
     normalize_advantages: bool = True
     recompute_old_logprobs: bool = True
@@ -42,6 +43,7 @@ class UpdateStats:
     value_loss: float = 0.0
     entropy: float = 0.0
     approx_kl: float = 0.0
+    ref_kl: float = 0.0
     clipfrac: float = 0.0
     epochs_run: int = 0
     early_stopped: bool = False
@@ -104,7 +106,7 @@ class PPO:
         st = UpdateStats()
         acc: dict[str, list[float]] = {k: [] for k in
                                        ("policy_loss", "value_loss", "entropy",
-                                        "approx_kl", "clipfrac")}
+                                        "approx_kl", "clipfrac", "ref_kl")}
         for epoch in range(cfg.epochs):
             epoch_batches = (self._partition(n, shuffle=True)
                              if cfg.shuffle_minibatches else batches)
@@ -114,7 +116,7 @@ class PPO:
                 micro = cfg.grad_accum_microbatch or len(idx)
                 chunks = [idx[i:i + micro] for i in range(0, len(idx), micro)]
                 mb_stats = {"policy_loss": [], "value_loss": [], "entropy": [],
-                            "approx_kl": [], "clipfrac": []}
+                            "approx_kl": [], "clipfrac": [], "ref_kl": []}
 
                 for sub in chunks:
                     new = self.policy.evaluate(roll.obs[sub], self._action(roll, sub))
@@ -130,10 +132,23 @@ class PPO:
                     ent_crla = new.entropy_crla.mean()
                     ent_tok = new.entropy_tokens.mean()
 
+                    # KL to the FROZEN reference (LoRA disabled). This is what the paper's
+                    # Figure 7 plots as "mean KL to the reference policy" -- a different
+                    # quantity from approx_kl, which measures drift from the rollout policy
+                    # within this update. Computed on LM tokens only: the CRLA and value heads
+                    # are freshly initialised and have no reference to diverge from.
+                    ref_kl_t = torch.zeros((), device=dev)
+                    if cfg.log_reference_kl and getattr(self.policy, "lm", None) is not None:
+                        ref_lp = self.policy.reference_logp(self._action(roll, sub))
+                        mask = to(roll.token_mask[sub])
+                        ntok = mask.sum().clamp(min=1)
+                        ref_kl_t = (((new.logp_tokens - ref_lp) * mask).sum() / ntok)
+
                     loss = (p_loss
                             + cfg.value_coef * v_loss
                             - cfg.entropy_coef_crla * ent_crla
-                            - cfg.entropy_coef_tokens * ent_tok)
+                            - cfg.entropy_coef_tokens * ent_tok
+                            + cfg.kl_coef * ref_kl_t)
                     # Weight by share of the minibatch so accumulation equals one big batch.
                     (loss * (len(sub) / len(idx))).backward()
 
@@ -142,6 +157,7 @@ class PPO:
                     mb_stats["entropy"].append(ent_crla.item())
                     mb_stats["approx_kl"].append(pstats["approx_kl"])
                     mb_stats["clipfrac"].append(pstats["clipfrac"])
+                    mb_stats["ref_kl"].append(float(ref_kl_t.detach()))
                     del new, loss, p_loss, v_loss
 
                 torch.nn.utils.clip_grad_norm_(
@@ -162,5 +178,5 @@ class PPO:
         mean = lambda k: sum(acc[k]) / max(len(acc[k]), 1)
         st.policy_loss, st.value_loss = mean("policy_loss"), mean("value_loss")
         st.entropy, st.approx_kl = mean("entropy"), mean("approx_kl")
-        st.clipfrac = mean("clipfrac")
+        st.clipfrac, st.ref_kl = mean("clipfrac"), mean("ref_kl")
         return st

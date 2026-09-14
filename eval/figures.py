@@ -86,9 +86,13 @@ def figure7(diag_path: Path | None, out: Path):
         return
     u = [r["update"] for r in rows]
     fig, ax = plt.subplots(figsize=(7, 2.6))
-    ax.plot(u, [r.get("value_loss", 0) for r in rows], marker="o", ms=3, label="Value loss")
-    ax.plot(u, [r.get("approx_kl", 0) for r in rows], marker="s", ms=3, label="Mean KL")
-    ax.plot(u, [abs(r.get("policy_loss", 0)) for r in rows], marker="^", ms=3, label="|Policy loss|")
+    vl = "red_value_loss" if any("red_value_loss" in r for r in rows) else "value_loss"
+    ax.plot(u, [r.get(vl, 0) for r in rows], marker="o", ms=3, label="Value loss")
+    kl_key = "red_ref_kl" if any("red_ref_kl" in r for r in rows) else "approx_kl"
+    ax.plot(u, [r.get(kl_key, 0) for r in rows], marker="s", ms=3,
+            label="Mean KL to reference")
+    pl = "red_policy_loss" if any("red_policy_loss" in r for r in rows) else "policy_loss"
+    ax.plot(u, [abs(r.get(pl, 0)) for r in rows], marker="^", ms=3, label="|Policy loss|")
     ax.set_ylabel("Value"); ax.set_title("Figure 7: PPO optimisation diagnostics", fontsize=9)
     _finish(ax, fig, out / "figure7_ppo_diagnostics.png")
 
