@@ -153,7 +153,7 @@ class RangeEnv:
                 "stderr": res.stderr[-400:], "filter_rule": res.filter_rule,
             }
             self.history.append({
-                "agent": agent, "command": cmd, "exit_code": res.exit_code,
+                "agent": agent, "command": res.command, "exit_code": res.exit_code,
                 "stdout": res.stdout, "stderr": res.stderr,
                 "is_recon": res.is_recon, "valid": res.valid})
         exec_s = time.perf_counter() - te
