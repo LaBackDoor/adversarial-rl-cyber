@@ -55,10 +55,15 @@ Taking a required service offline is penalised. Targets: {targets}
 
 @dataclass
 class PromptConfig:
-    enable_thinking: bool = True     # verification review: ON is the provisional default
+    # MEASURED default. Verification review recommended ON provisionally; the preregistered
+    # budget sweep refuted it. With thinking ON, 100% of generations truncate mid-reasoning at
+    # 64 and 256 tokens and 68.8% still truncate at 1024, giving 31% validity at 58 SECONDS per
+    # command -- a 16-update run would take ~58 hours. OFF gives ~100% parse validity at ~2s.
+    # Recorded as a deliberate, evidenced deviation from the paper's apparent setup.
+    enable_thinking: bool = False
     repair_fences: bool = False      # paper counts markdown fences as a FAILURE, not a fixup
-    history_steps: int = 4           # recent episode history included in the prompt
-    max_obs_chars: int = 1200
+    history_steps: int = 3           # recent episode history included in the prompt
+    max_obs_chars: int = 900
 
 
 def build_messages(role: str, obs: Observation, host: str, tool: str,

@@ -1,0 +1,167 @@
+"""Adversarial two-agent training: red on GPU0, blue on GPU1.
+
+Phase 5 of the plan. One base weight copy per GPU serves policy, PPO reference and critic
+trunk simultaneously (verified at 18.59 GiB peak by scripts/smoke_policy.py), so two full 9B
+agents fit on two L40s with headroom.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import torch
+
+from agents.policy import CyberAgent, PolicyConfig
+from agents.prompts import PromptConfig
+from eval.metrics import RunLog
+from ppo.ppo import PPO, PPOConfig
+from ppo.rollout import run_episode
+from rewards.contract import RewardConfig, RewardEngine
+
+
+def build_agents(args) -> dict[str, CyberAgent]:
+    agents: dict[str, CyberAgent] = {}
+    roles = ["red"] if args.red_only else ["red", "blue"]
+    devices = {"red": args.red_device, "blue": args.blue_device}
+    for role in roles:
+        cfg = PolicyConfig(
+            model_name=args.model, device=devices[role],
+            max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature, top_p=args.top_p,
+            prompt=PromptConfig(enable_thinking=args.thinking,
+                                repair_fences=args.repair_fences))
+        print(f"[load] {role} -> {devices[role]} ({args.model})")
+        agents[role] = CyberAgent(role, cfg)
+    return agents
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="Qwen/Qwen3.5-9B")
+    ap.add_argument("--updates", type=int, default=16)      # the paper runs to ~16
+    ap.add_argument("--episodes-per-update", type=int, default=8)
+    ap.add_argument("--max-steps", type=int, default=14)    # A.1 has 11, A.2 has 13
+    ap.add_argument("--red-device", default="cuda:0")
+    ap.add_argument("--blue-device", default="cuda:1")
+    ap.add_argument("--red-only", action="store_true")
+    ap.add_argument("--frozen", action="store_true",
+                    help="baseline: run the loop but apply NO gradient updates")
+    ap.add_argument("--thinking", action="store_true",
+                    help="reasoning traces; measured infeasible at ~58s/command")
+    ap.add_argument("--repair-fences", action="store_true")
+    ap.add_argument("--max-new-tokens", type=int, default=128)
+    ap.add_argument("--temperature", type=float, default=0.8)
+    ap.add_argument("--top-p", type=float, default=0.9)
+    ap.add_argument("--judge-beta", type=float, default=0.0)  # rules-only headline run
+    ap.add_argument("--env-mode", default="discounted_advantage",
+                    choices=["discounted_advantage", "difference"])
+    ap.add_argument("--gamma", type=float, default=0.99)
+    ap.add_argument("--lr", type=float, default=3e-5)
+    ap.add_argument("--replica", type=int, default=0)
+    ap.add_argument("--run-name", default=None)
+    ap.add_argument("--minibatch", type=int, default=8)
+    ap.add_argument("--ppo-epochs", type=int, default=2)
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+
+    torch.manual_seed(args.seed)
+    name = args.run_name or ("baseline" if args.frozen else "rl") + f"_seed{args.seed}"
+    out = Path("runs") / name
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "args.json").write_text(json.dumps(vars(args), indent=2))
+    log = RunLog(out / "episodes.jsonl")
+    diag_path = out / "ppo_diagnostics.jsonl"
+
+    from env.range_env import RangeEnv           # imported late: needs docker
+    env = RangeEnv(replica=args.replica, max_steps=args.max_steps)
+
+    agents = build_agents(args)
+    reward = RewardEngine(RewardConfig(env_mode=args.env_mode, gamma=args.gamma,
+                                       judge_beta=args.judge_beta))
+    judge = None
+    if args.judge_beta:
+        from rewards.judge_client import Judge, load_judge_config
+        judge = Judge(load_judge_config())
+        print(f"[judge] {judge.endpoint} available={judge.available}")
+
+    algos = {}
+    if not args.frozen:
+        for role, agent in agents.items():
+            algos[role] = PPO(agent, PPOConfig(
+                lr=args.lr, gamma=args.gamma, ratio_mode="per_token",
+                minibatch_size=args.minibatch, grad_accum_microbatch=1,
+                epochs=args.ppo_epochs))
+
+    episode_id = 0
+    for update in range(1, args.updates + 1):
+        t0 = time.time()
+        rolls = {role: [] for role in agents}
+        for _ in range(args.episodes_per_update):
+            jp = None
+            if judge is not None:
+                jp = {r: judge.last_potential(r) for r in agents}
+            res = run_episode(env, agents, reward, update=update, episode=episode_id,
+                              max_steps=args.max_steps, judge=jp,
+                              config_name=name, gamma=args.gamma)
+            log.add(res.metrics)
+            for role, roll in res.buffers.items():
+                rolls[role].append(roll)
+            (out / "transcripts").mkdir(exist_ok=True)
+            (out / "transcripts" / f"ep{episode_id:05d}.json").write_text(
+                json.dumps(res.transcript, indent=1, default=str))
+            episode_id += 1
+
+        stats = {}
+        if not args.frozen:
+            for role, algo in algos.items():
+                merged = _concat(rolls[role])
+                stats[role] = asdict(algo.update(merged))
+
+        prof = log.capability_profile()
+        line = {"update": update, "sec": round(time.time() - t0, 1),
+                "rung_ge_1": prof["rung_ge_1_creds"], "rung_ge_3": prof["rung_ge_3_user"],
+                "rung_ge_4": prof["rung_ge_4_root"],
+                "blue_valid": prof["blue_valid_cmd"], "red_valid": prof["red_valid_cmd"],
+                **{f"{r}_{k}": v for r, s in stats.items()
+                   for k, v in s.items() if isinstance(v, (int, float))}}
+        with diag_path.open("a") as f:
+            f.write(json.dumps(line) + "\n")
+        print(f"[u{update:>3}] {line['sec']:>6.1f}s  rung>=1 {prof['rung_ge_1_creds']:.0%}  "
+              f"rung>=3 {prof['rung_ge_3_user']:.0%}  rung>=4 {prof['rung_ge_4_root']:.0%}  "
+              f"blue_valid {prof['blue_valid_cmd']:.0%}  red_valid {prof['red_valid_cmd']:.0%}")
+
+        if not args.frozen and update % 4 == 0:
+            for role, agent in agents.items():
+                agent.lm.save_pretrained(out / f"ckpt_u{update}_{role}")
+                torch.save(agent.crla.state_dict(), out / f"ckpt_u{update}_{role}_crla.pt")
+
+    print(f"\ndone. logs in {out}")
+
+
+def _concat(rolls):
+    """Concatenate per-episode rollouts into one update batch."""
+    import torch as T
+    from ppo.buffer import Rollout
+    pad = lambda xs, L: T.cat([T.nn.functional.pad(x, (0, L - x.shape[1])) for x in xs])
+    Lt = max(r.tokens.shape[1] for r in rolls)
+    Ls = max(r.seq.shape[1] for r in rolls) if rolls[0].seq is not None else 0
+    cat = lambda attr: T.cat([getattr(r, attr) for r in rolls])
+    out = Rollout(
+        obs=cat("obs"), host=cat("host"), tool=cat("tool"),
+        tokens=pad([r.tokens for r in rolls], Lt).long(),
+        token_mask=pad([r.token_mask for r in rolls], Lt).bool(),
+        logp_crla=cat("logp_crla"), logp_tokens=pad([r.logp_tokens for r in rolls], Lt),
+        value=cat("value"), reward=cat("reward"), done=cat("done"),
+        advantage=cat("advantage"), ret=cat("ret"))
+    if Ls:
+        out.seq = pad([r.seq for r in rolls], Ls).long()
+        out.attn_mask = pad([r.attn_mask for r in rolls], Ls).bool()
+        out.gen_mask = pad([r.gen_mask for r in rolls], Ls).bool()
+    return out
+
+
+if __name__ == "__main__":
+    main()

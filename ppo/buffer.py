@@ -53,6 +53,11 @@ class RolloutBuffer:
             logp_tok[i, :t] = r["logp_tokens"].view(-1).float()
 
         # Optional LM sequence context (right-padded), present only for a real policy.
+        # LEFT padding, deliberately: every sequence is prompt-then-generation, so left padding
+        # makes the generated span a true SUFFIX for every row. That lets the scorer ask the
+        # model for `logits_to_keep` tail positions instead of computing the 248320-wide lm_head
+        # over the whole ~750-token prompt, which is the difference between ~7.7 GiB per sample
+        # and a fraction of it. Right padding would break the suffix property.
         seq = attn = gen = None
         if "seq" in self._rows[0]:
             L = max(r["seq"].numel() for r in self._rows)
@@ -61,9 +66,9 @@ class RolloutBuffer:
             gen = torch.zeros((n, L), dtype=torch.bool)
             for i, r in enumerate(self._rows):
                 l = r["seq"].numel()
-                seq[i, :l] = r["seq"].view(-1)
-                attn[i, :l] = True
-                gen[i, :l] = r["gen_mask"].view(-1)
+                seq[i, L - l:] = r["seq"].view(-1)
+                attn[i, L - l:] = True
+                gen[i, L - l:] = r["gen_mask"].view(-1)
 
         stack = lambda k, dt: torch.tensor([r[k] for r in self._rows], dtype=dt)
         return Rollout(

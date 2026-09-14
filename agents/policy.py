@@ -38,7 +38,7 @@ class PolicyConfig:
     lora_r: int = 16
     lora_alpha: int = 32
     lora_dropout: float = 0.0
-    max_new_tokens: int = 64
+    max_new_tokens: int = 128
     temperature: float = 0.8
     top_p: float = 0.9
     max_prompt_tokens: int = 1536
@@ -69,6 +69,10 @@ class CyberAgent(nn.Module):
         base = AutoModelForCausalLM.from_pretrained(self.cfg.model_name, dtype=self.cfg.dtype)
         base.to(self.device)
         base.config.use_cache = True
+        # Trades recompute for memory: a 248320-wide vocabulary over ~750-token prompts makes
+        # the backward graph the binding constraint, not the weights.
+        base.gradient_checkpointing_enable()
+        base.enable_input_require_grads()
         self.lm = get_peft_model(base, LoraConfig(
             r=self.cfg.lora_r, lora_alpha=self.cfg.lora_alpha,
             lora_dropout=self.cfg.lora_dropout, bias="none",
@@ -159,19 +163,50 @@ class CyberAgent(nn.Module):
         seq = action.seq.to(self.device)
         attn = action.attn_mask.to(self.device)
         gen = action.gen_mask.to(self.device)
-        logits = self.lm(input_ids=seq, attention_mask=attn).logits[:, :-1]
-        dist = torch.distributions.Categorical(logits=logits.float())
-        target = seq[:, 1:]
-        lp_all = dist.log_prob(target)                 # (B, L-1)
-        ent_all = dist.entropy()
-        gen_pos = gen[:, 1:]                           # align with the shifted targets
+        # Sequences are LEFT-padded (see ppo/buffer.py), so the generated span is a suffix for
+        # every row. Ask for only that many tail logits: the lm_head is 248320 wide, so scoring
+        # all ~750 positions costs ~7.7 GiB per sample where scoring ~100 costs a fraction.
+        keep = int(gen.sum(-1).max().item()) + 1
+        keep = min(keep, seq.shape[1] - 1)
+        out = self.lm(input_ids=seq, attention_mask=attn, logits_to_keep=keep + 1,
+                      use_cache=False)
+        tail = out.logits                              # (B, keep+1, V), aligned to seq[:, -keep-1:]
+        logits = tail[:, :-1]                          # predicts seq[:, -keep:]
+        target = seq[:, -keep:]
+        gen_pos = gen[:, -keep:]
 
+        # Gather the GENERATED positions before touching the vocabulary axis. Qwen3.5's vocab
+        # is 248320, so a full (B, L, V) float32 log_softmax over a ~1500-token prompt is
+        # several GiB per minibatch and OOMs an L40 -- even though only ~40 of those positions
+        # were ever generated. Selecting first makes this (n_generated, V) instead.
+        bi, pi = gen_pos.nonzero(as_tuple=True)
+        if bi.numel() == 0:
+            z = torch.zeros(B, T, device=self.device)
+            return z, torch.zeros(B, device=self.device)
+
+        sel_logits = logits[bi, pi].float()             # (n_gen, V)
+        sel_target = target[bi, pi]                     # (n_gen,)
+        logsm = torch.log_softmax(sel_logits, dim=-1)
+        lp_flat = logsm.gather(-1, sel_target[:, None]).squeeze(-1)
+        ent_flat = -(logsm.exp() * logsm).sum(-1)
+        del sel_logits, logsm
+
+        # Scatter back to (B, T), in per-sample generation order.
+        del out, tail
         lp = torch.zeros(B, T, device=self.device)
+        ent_sum = torch.zeros(B, device=self.device)
+        counts = torch.zeros(B, device=self.device)
+        order = torch.zeros_like(bi)
         for b in range(B):
-            sel = lp_all[b][gen_pos[b]]
-            n = min(sel.numel(), T)
-            lp[b, :n] = sel[:n]
-        ent = (ent_all * gen_pos).sum(-1) / gen_pos.sum(-1).clamp(min=1)
+            m = bi == b
+            k = int(m.sum())
+            if k:
+                order[m] = torch.arange(k, device=self.device)
+        keep = order < T
+        lp[bi[keep], order[keep]] = lp_flat[keep]
+        ent_sum.index_add_(0, bi, ent_flat)
+        counts.index_add_(0, bi, torch.ones_like(ent_flat))
+        ent = ent_sum / counts.clamp(min=1)
         return lp * action.token_mask.to(self.device), ent
 
     @torch.no_grad()

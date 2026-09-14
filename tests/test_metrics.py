@@ -45,9 +45,22 @@ def test_rung_two_degeneracy_is_allowed():
 
 def test_valid_rate_aggregates_over_commands_not_episodes():
     log = _log()
-    log.add(EpisodeMetrics(blue_valid=1, blue_total=10))
-    log.add(EpisodeMetrics(blue_valid=9, blue_total=10))
+    log.add(EpisodeMetrics(blue_clean=1, blue_valid=1, blue_total=10))
+    log.add(EpisodeMetrics(blue_clean=9, blue_valid=9, blue_total=10))
     assert log.valid_command_rate("blue") == 0.5
+
+
+def test_headline_metric_is_clean_execution_not_parse_rate():
+    """Paper Figure 5 counts commands that parse AND execute cleanly.
+
+    A model guessing wrong credentials parses ~100% of the time but executes cleanly far less
+    often. Reporting parse-rate as the headline would make our numbers incomparable to the
+    paper's 51% / 76%.
+    """
+    log = _log()
+    log.add(EpisodeMetrics(blue_total=10, blue_valid=10, blue_clean=3))
+    assert log.parse_rate("blue") == 1.0
+    assert log.valid_command_rate("blue") == 0.3
 
 
 def test_roundtrip_through_jsonl():

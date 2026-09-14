@@ -215,11 +215,18 @@ class RangeReplica:
         self.assert_no_published_ports()
         self.verify_ground_truth()
 
-    def down(self, *, remove_images: bool = False) -> None:
+    def down(self, *, remove_snapshots: bool = True) -> None:
+        """Tear the replica down.  Snapshot images go too, by default.
+
+        A snapshot outlives the containers it was committed from, but its flags and
+        credentials belong to that build.  Keeping one across a teardown means the next
+        `reset()` silently restores a range whose secrets no longer match `secrets.json`;
+        `verify_ground_truth()` would catch it, but not having the trap is better.
+        """
         t0 = time.perf_counter()
         self._compose("down", "-v", "--remove-orphans", "-t", "3",
                       timeout=600, check=False)
-        if remove_images:
+        if remove_snapshots:
             for svc in SERVICES:
                 _run(["docker", "image", "rm", "-f", self.snapshot_image(svc)],
                      check=False, timeout=120)
@@ -434,7 +441,8 @@ def _cli() -> int:
     ap.add_argument("-n", "--replicas", type=int, default=1)
     ap.add_argument("--no-build", action="store_true")
     ap.add_argument("--keep-secrets", action="store_true")
-    ap.add_argument("--remove-images", action="store_true")
+    ap.add_argument("--keep-snapshots", action="store_true",
+                    help="leave the committed snapshot images in place on down")
     args = ap.parse_args()
 
     fleet = RangeFleet(args.replicas)
@@ -445,7 +453,7 @@ def _cli() -> int:
             r.snapshot()
             print(f"[{r.project}] up + snapshot: {json.dumps(r.timing.as_dict(), indent=2)}")
     elif args.action == "down":
-        fleet.down(remove_images=args.remove_images)
+        fleet.down(remove_snapshots=not args.keep_snapshots)
         print("down")
     elif args.action == "snapshot":
         fleet.snapshot_all()

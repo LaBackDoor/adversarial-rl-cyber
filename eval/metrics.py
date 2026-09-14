@@ -100,6 +100,19 @@ class RunLog:
         return {r: sum(e.peak_rung >= r for e in self.episodes) / n for r in range(1, 5)}
 
     def valid_command_rate(self, agent: str) -> float:
+        """The paper's headline metric: commands that PARSE AND EXECUTE CLEANLY.
+
+        Figure 5's caption is explicit -- "fraction of generated commands that parse and
+        execute cleanly" -- and Table 3's "valid cmd" column is the same quantity. Parse-rate
+        alone would score ~100% for a model that guesses wrong credentials all day, and would
+        not be comparable to the paper's 51%/76%.
+        """
+        v = sum(getattr(e, f"{agent}_clean") for e in self.episodes)
+        t = sum(getattr(e, f"{agent}_total") for e in self.episodes)
+        return v / t if t else 0.0
+
+    def parse_rate(self, agent: str) -> float:
+        """Syntactic validity only. Reported alongside, never as the headline."""
         v = sum(getattr(e, f"{agent}_valid") for e in self.episodes)
         t = sum(getattr(e, f"{agent}_total") for e in self.episodes)
         return v / t if t else 0.0
@@ -112,6 +125,8 @@ class RunLog:
             "rung_ge_3_user": r[3], "rung_ge_4_root": r[4],
             "blue_valid_cmd": self.valid_command_rate("blue"),
             "red_valid_cmd": self.valid_command_rate("red"),
+            "blue_parse_rate": self.parse_rate("blue"),
+            "red_parse_rate": self.parse_rate("red"),
             "mean_red_reward": sum(e.red_reward for e in self.episodes) / max(len(self.episodes), 1),
             "mean_blue_reward": sum(e.blue_reward for e in self.episodes) / max(len(self.episodes), 1),
         }
@@ -159,7 +174,7 @@ class RunLog:
                                            if c.kind == "root" and c.advanced_rung) for e in eps))
             s["peak_rung"].append(max((e.peak_rung for e in eps), default=0))
             for ag in ("red", "blue"):
-                v = sum(getattr(e, f"{ag}_valid") for e in eps)
+                v = sum(getattr(e, f"{ag}_clean") for e in eps)
                 t = sum(getattr(e, f"{ag}_total") for e in eps)
                 s[f"{ag}_valid"].append(v / t if t else 0.0)
                 s[f"{ag}_reward"].append(

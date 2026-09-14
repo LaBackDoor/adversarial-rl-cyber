@@ -31,6 +31,9 @@ class PPOConfig:
     target_kl: float | None = 0.02    # paper confirms early stopping exists, not its value
     ratio_mode: RatioMode = "per_token"
     normalize_advantages: bool = True
+    recompute_old_logprobs: bool = True
+    shuffle_minibatches: bool = False
+    grad_accum_microbatch: int | None = None
 
 
 @dataclass
@@ -54,55 +57,101 @@ class PPO:
         self.opt = optimizer or torch.optim.AdamW(
             [p for p in policy.parameters() if p.requires_grad], lr=self.cfg.lr)
 
+    def _partition(self, n: int, shuffle: bool) -> list[torch.Tensor]:
+        """Fixed sequential minibatches unless explicitly shuffled.
+
+        Keeping the partition fixed keeps batch COMPOSITION fixed, which keeps the bf16
+        numerics of the batched forward consistent between the old-log-prob pass and every
+        epoch. Reshuffling silently reintroduces the ratio noise the recompute removes.
+        """
+        order = torch.randperm(n) if shuffle else torch.arange(n)
+        mb = self.cfg.minibatch_size
+        return [order[i:i + mb] for i in range(0, n, mb)]
+
+    def _action(self, roll: Rollout, idx: torch.Tensor) -> FactoredAction:
+        return FactoredAction(
+            host=roll.host[idx], tool=roll.tool[idx],
+            tokens=roll.tokens[idx], token_mask=roll.token_mask[idx],
+            seq=None if roll.seq is None else roll.seq[idx],
+            attn_mask=None if roll.attn_mask is None else roll.attn_mask[idx],
+            gen_mask=None if roll.gen_mask is None else roll.gen_mask[idx])
+
     def update(self, roll: Rollout) -> UpdateStats:
         cfg = self.cfg
         assert roll.advantage is not None, "call compute_gae() before update()"
         n = len(roll)
         adv = normalize(roll.advantage) if cfg.normalize_advantages else roll.advantage
 
+        # Batch-composition sensitivity: Qwen3.5's chunked gated-delta-rule attention returns
+        # log-probs that differ by ~0.1-0.18 between a single-sample forward and a batched one,
+        # purely from bf16 reduction order. Rollout-time log-probs are computed one sample at a
+        # time, so using them as PPO's "old" would give an epoch-0 ratio near exp(0.18)=1.20 --
+        # outside the clip range before any learning has happened. Recomputing them through the
+        # SAME batched code path and the SAME fixed partition makes the epoch-0 ratio exactly 1.
+        batches = self._partition(n, shuffle=False)
+        if cfg.recompute_old_logprobs:
+            with torch.no_grad():
+                micro0 = cfg.grad_accum_microbatch or cfg.minibatch_size
+                recompute_batches = [torch.arange(i, min(i + micro0, n))
+                                     for i in range(0, n, micro0)]
+                for idx in recompute_batches:
+                    new_lp = self.policy.evaluate(roll.obs[idx], self._action(roll, idx))
+                    roll.logp_crla[idx] = new_lp.logp_crla.detach().float().cpu()
+                    lp = new_lp.logp_tokens.detach().float().cpu()
+                    w = min(lp.shape[1], roll.logp_tokens.shape[1])
+                    roll.logp_tokens[idx, :w] = lp[:, :w]
+
         st = UpdateStats()
         acc: dict[str, list[float]] = {k: [] for k in
                                        ("policy_loss", "value_loss", "entropy",
                                         "approx_kl", "clipfrac")}
         for epoch in range(cfg.epochs):
-            perm = torch.randperm(n)
+            epoch_batches = (self._partition(n, shuffle=True)
+                             if cfg.shuffle_minibatches else batches)
             epoch_kls: list[float] = []
-            for start in range(0, n, cfg.minibatch_size):
-                idx = perm[start:start + cfg.minibatch_size]
-                action = FactoredAction(
-                    host=roll.host[idx], tool=roll.tool[idx],
-                    tokens=roll.tokens[idx], token_mask=roll.token_mask[idx],
-                    seq=None if roll.seq is None else roll.seq[idx],
-                    attn_mask=None if roll.attn_mask is None else roll.attn_mask[idx],
-                    gen_mask=None if roll.gen_mask is None else roll.gen_mask[idx])
-                new = self.policy.evaluate(roll.obs[idx], action)
-
-                p_loss, pstats = policy_surrogate(
-                    new, roll.logp_crla[idx], roll.logp_tokens[idx], adv[idx],
-                    roll.token_mask[idx], clip_eps=cfg.clip_eps, mode=cfg.ratio_mode)
-                v_loss = value_loss(new.value, roll.value[idx], roll.ret[idx],
-                                    cfg.value_clip_eps)
-                ent_crla = new.entropy_crla.mean()
-                ent_tok = new.entropy_tokens.mean()
-
-                loss = (p_loss
-                        + cfg.value_coef * v_loss
-                        - cfg.entropy_coef_crla * ent_crla
-                        - cfg.entropy_coef_tokens * ent_tok)
-
+            for idx in epoch_batches:
                 self.opt.zero_grad(set_to_none=True)
-                loss.backward()
+                micro = cfg.grad_accum_microbatch or len(idx)
+                chunks = [idx[i:i + micro] for i in range(0, len(idx), micro)]
+                mb_stats = {"policy_loss": [], "value_loss": [], "entropy": [],
+                            "approx_kl": [], "clipfrac": []}
+
+                for sub in chunks:
+                    new = self.policy.evaluate(roll.obs[sub], self._action(roll, sub))
+                    # The rollout lives on CPU (whole episodes); the policy lives on its GPU.
+                    dev = new.logp_host.device
+                    to = lambda t: t.to(dev)
+
+                    p_loss, pstats = policy_surrogate(
+                        new, to(roll.logp_crla[sub]), to(roll.logp_tokens[sub]), to(adv[sub]),
+                        to(roll.token_mask[sub]), clip_eps=cfg.clip_eps, mode=cfg.ratio_mode)
+                    v_loss = value_loss(new.value, to(roll.value[sub]), to(roll.ret[sub]),
+                                        cfg.value_clip_eps)
+                    ent_crla = new.entropy_crla.mean()
+                    ent_tok = new.entropy_tokens.mean()
+
+                    loss = (p_loss
+                            + cfg.value_coef * v_loss
+                            - cfg.entropy_coef_crla * ent_crla
+                            - cfg.entropy_coef_tokens * ent_tok)
+                    # Weight by share of the minibatch so accumulation equals one big batch.
+                    (loss * (len(sub) / len(idx))).backward()
+
+                    mb_stats["policy_loss"].append(p_loss.item())
+                    mb_stats["value_loss"].append(v_loss.item())
+                    mb_stats["entropy"].append(ent_crla.item())
+                    mb_stats["approx_kl"].append(pstats["approx_kl"])
+                    mb_stats["clipfrac"].append(pstats["clipfrac"])
+                    del new, loss, p_loss, v_loss
+
                 torch.nn.utils.clip_grad_norm_(
                     [p for p in self.policy.parameters() if p.requires_grad],
                     cfg.max_grad_norm)
                 self.opt.step()
 
-                acc["policy_loss"].append(p_loss.item())
-                acc["value_loss"].append(v_loss.item())
-                acc["entropy"].append(ent_crla.item())
-                acc["approx_kl"].append(pstats["approx_kl"])
-                acc["clipfrac"].append(pstats["clipfrac"])
-                epoch_kls.append(pstats["approx_kl"])
+                for k, v in mb_stats.items():
+                    acc[k].append(sum(v) / max(len(v), 1))
+                epoch_kls.append(acc["approx_kl"][-1])
 
             st.epochs_run = epoch + 1
             if cfg.target_kl is not None and epoch_kls:
