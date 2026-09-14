@@ -39,7 +39,12 @@ def run_episode(env, agents: dict, reward: RewardEngine, *, update: int = 0,
                 episode: int = 0, max_steps: int = 14, judge=None,
                 config_name: str = "", gamma: float = 0.99,
                 gae_lambda: float = 0.95) -> EpisodeResult:
-    """One concurrent red/blue episode. `agents` maps role -> CyberAgent."""
+    """One concurrent red/blue episode. `agents` maps role -> CyberAgent.
+
+    `judge`, when given, is a live Judge CLIENT, not a precomputed dict: the PBRS term needs
+    Phi(s') evaluated on the state each transition actually produced. It sees only the
+    observation, never the command -- that is what makes the shaping term potential-based.
+    """
     obs = env.reset()
     reward.reset()
     buffers = {role: RolloutBuffer() for role in agents}
@@ -72,8 +77,13 @@ def run_episode(env, agents: dict, reward: RewardEngine, *, update: int = 0,
                 command=a["command"], valid=a["valid"] and ex.get("executed", True),
                 exit_code=ex.get("exit_code"), timed_out=ex.get("timed_out", False),
                 is_recon=ex.get("is_recon", False))
+        judge_potentials = None
+        if judge is not None:
+            # State only. Passing the command here would break potential-based shaping.
+            judge_potentials = {role: judge.score(obs_next.probe_text, agent=role)
+                                for role in agents}
         breakdowns = reward.step(state, red=agent_actions["red"],
-                                 blue=agent_actions.get("blue"), judge=judge)
+                                 blue=agent_actions.get("blue"), judge=judge_potentials)
 
         # 4. Record captures, distinguishing rung ADVANCEMENT from a bare flag read.
         advanced = reward.max_rung > prev_max_rung

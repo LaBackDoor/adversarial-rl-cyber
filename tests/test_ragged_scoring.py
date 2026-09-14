@@ -120,3 +120,56 @@ def test_entropy_is_per_row_mean_not_contaminated_by_other_rows():
         _, act_s = build([row])
         _, ent_s = ag._score_tokens(act_s)
         assert ent_b[i] == pytest.approx(float(ent_s[0]), abs=1e-4)
+
+
+def test_concat_across_episodes_preserves_the_suffix_invariant():
+    """Merging episodes of different sequence lengths must keep generation at the END.
+
+    Regression: `_concat` originally right-padded everything, so any episode shorter than the
+    batch maximum had its generated span pushed away from the end and the tail-only scorer read
+    the wrong tokens -- silently, with plausible training curves.
+    """
+    from train.train import _concat
+    from ppo.buffer import compute_gae
+
+    eps = []
+    for rows in ([(20, 5), (25, 7)], [(60, 30), (55, 12)]):     # short episode, long episode
+        r, _ = build(rows)
+        eps.append(compute_gae(r, gamma=0.99, lam=0.95))
+    merged = _concat(eps)
+
+    L = merged.seq.shape[1]
+    lengths = [5, 7, 30, 12]
+    for i, glen in enumerate(lengths):
+        assert merged.gen_mask[i, L - glen:].all(), (
+            f"row {i}: generation must remain a suffix after concat")
+        assert not merged.gen_mask[i, :L - glen].any(), (
+            f"row {i}: nothing before the suffix may be marked generated")
+    # token-indexed arrays stay LEFT-aligned (index 0 = first generated token)
+    for i, glen in enumerate(lengths):
+        assert merged.token_mask[i, :glen].all()
+        assert not merged.token_mask[i, glen:].any()
+
+
+def test_concat_scoring_matches_per_episode_scoring():
+    """End to end: scores after concat equal scores of each episode alone."""
+    from train.train import _concat
+    from ppo.buffer import compute_gae
+    ag = StubAgent()
+
+    groups = [[(20, 5), (25, 7)], [(60, 30), (55, 12)]]
+    eps = [compute_gae(build(g)[0], gamma=0.99, lam=0.95) for g in groups]
+    merged = _concat(eps)
+    lp_merged, _ = ag._score_tokens(FactoredAction(
+        host=merged.host, tool=merged.tool, tokens=merged.tokens,
+        token_mask=merged.token_mask, seq=merged.seq,
+        attn_mask=merged.attn_mask, gen_mask=merged.gen_mask))
+
+    row = 0
+    for g in groups:
+        _, act = build(g)
+        lp_alone, _ = ag._score_tokens(act)
+        for j, (_, glen) in enumerate(g):
+            assert torch.allclose(lp_merged[row, :glen], lp_alone[j, :glen], atol=1e-5), (
+                f"row {row} disagrees after concat")
+            row += 1

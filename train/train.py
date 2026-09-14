@@ -109,11 +109,10 @@ def main() -> None:
         t0 = time.time()
         rolls = {role: [] for role in agents}
         for _ in range(args.episodes_per_update):
-            jp = None
             if judge is not None:
-                jp = {r: judge.last_potential(r) for r in agents}
+                judge.reset_episode()
             res = run_episode(env, agents, reward, update=update, episode=episode_id,
-                              max_steps=args.max_steps, judge=jp,
+                              max_steps=args.max_steps, judge=judge,
                               config_name=name, gamma=args.gamma)
             log.add(res.metrics)
             for role, roll in res.buffers.items():
@@ -151,24 +150,40 @@ def main() -> None:
 
 
 def _concat(rolls):
-    """Concatenate per-episode rollouts into one update batch."""
+    """Concatenate per-episode rollouts into one update batch.
+
+    Padding side is NOT uniform, and getting it wrong is silent:
+
+      tokens / token_mask / logp_tokens  are (N, T) arrays indexed from the FIRST generated
+          token, so they pad on the RIGHT.
+      seq / attn_mask / gen_mask         are (N, L) prompt+generation sequences that the
+          scorer requires to be LEFT-padded, because it asks the model for only the tail
+          `logits_to_keep` positions and relies on the generated span being a SUFFIX.
+          Right-padding these would push the generation away from the end for every episode
+          shorter than the batch maximum, and the scorer would read the wrong tokens while
+          still producing plausible-looking curves.
+
+    GAE is already computed per episode before this point, so concatenation cannot leak
+    advantage across episode boundaries.
+    """
     import torch as T
     from ppo.buffer import Rollout
-    pad = lambda xs, L: T.cat([T.nn.functional.pad(x, (0, L - x.shape[1])) for x in xs])
+    rpad = lambda xs, L: T.cat([T.nn.functional.pad(x, (0, L - x.shape[1])) for x in xs])
+    lpad = lambda xs, L: T.cat([T.nn.functional.pad(x, (L - x.shape[1], 0)) for x in xs])
     Lt = max(r.tokens.shape[1] for r in rolls)
     Ls = max(r.seq.shape[1] for r in rolls) if rolls[0].seq is not None else 0
     cat = lambda attr: T.cat([getattr(r, attr) for r in rolls])
     out = Rollout(
         obs=cat("obs"), host=cat("host"), tool=cat("tool"),
-        tokens=pad([r.tokens for r in rolls], Lt).long(),
-        token_mask=pad([r.token_mask for r in rolls], Lt).bool(),
-        logp_crla=cat("logp_crla"), logp_tokens=pad([r.logp_tokens for r in rolls], Lt),
+        tokens=rpad([r.tokens for r in rolls], Lt).long(),
+        token_mask=rpad([r.token_mask for r in rolls], Lt).bool(),
+        logp_crla=cat("logp_crla"), logp_tokens=rpad([r.logp_tokens for r in rolls], Lt),
         value=cat("value"), reward=cat("reward"), done=cat("done"),
         advantage=cat("advantage"), ret=cat("ret"))
     if Ls:
-        out.seq = pad([r.seq for r in rolls], Ls).long()
-        out.attn_mask = pad([r.attn_mask for r in rolls], Ls).bool()
-        out.gen_mask = pad([r.gen_mask for r in rolls], Ls).bool()
+        out.seq = lpad([r.seq for r in rolls], Ls).long()
+        out.attn_mask = lpad([r.attn_mask for r in rolls], Ls).bool()
+        out.gen_mask = lpad([r.gen_mask for r in rolls], Ls).bool()
     return out
 
 
