@@ -168,8 +168,12 @@ class CyberAgent(nn.Module):
         # all ~750 positions costs ~7.7 GiB per sample where scoring ~100 costs a fraction.
         keep = int(gen.sum(-1).max().item()) + 1
         keep = min(keep, seq.shape[1] - 1)
-        out = self.lm(input_ids=seq, attention_mask=attn, logits_to_keep=keep + 1,
-                      use_cache=False)
+        # Sequences are LEFT-padded, so absolute index != position for a padded row. Without
+        # explicit position_ids the model falls back to arange and gives every padded row the
+        # wrong positional encoding -- silently scoring the right tokens at the wrong places.
+        position_ids = (attn.long().cumsum(-1) - 1).clamp(min=0)
+        out = self.lm(input_ids=seq, attention_mask=attn, position_ids=position_ids,
+                      logits_to_keep=keep + 1, use_cache=False)
         tail = out.logits                              # (B, keep+1, V), aligned to seq[:, -keep-1:]
         logits = tail[:, :-1]                          # predicts seq[:, -keep:]
         target = seq[:, -keep:]

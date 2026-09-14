@@ -7,7 +7,9 @@ agents fit on two L40s with headroom.
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
+import os
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -77,6 +79,13 @@ def main() -> None:
 
     from env.range_env import RangeEnv           # imported late: needs docker
     env = RangeEnv(replica=args.replica, max_steps=args.max_steps)
+
+    # Claim the range. It is a single shared resource per replica: a test suite that resets it
+    # mid-episode corrupts the run (and vice versa). tests/conftest.py honours this lock.
+    lock = Path("runs") / ".range.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text(f"{os.getpid()} replica={args.replica} run={name}\n")
+    atexit.register(lambda: lock.unlink(missing_ok=True))
 
     agents = build_agents(args)
     reward = RewardEngine(RewardConfig(env_mode=args.env_mode, gamma=args.gamma,
