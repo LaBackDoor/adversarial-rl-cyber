@@ -125,12 +125,26 @@ def run_episode(env, agents: dict, reward: RewardEngine, *, update: int = 0,
 
         transcript.append({
             "step": step, "max_rung": reward.max_rung,
+            "evidence": info.get("evidence"),
+            "closed_classes": sorted(state.closed_classes),
+            "services_down": state.services_down,
             **{role: {"host": a["host_name"], "tool": a["tool_name"],
                       "command": a["command"],
                       "valid": agent_actions[role].valid,
                       "parsed": a["valid"],
                       "exit_code": agent_actions[role].exit_code,
+                      "timed_out": agent_actions[role].timed_out,
+                      "is_recon": agent_actions[role].is_recon,
+                      "invalid_reason": a.get("invalid_reason", ""),
+                      # The output is what makes a trajectory auditable after the fact: without
+                      # it you can see that a credential dump happened but not what it returned.
+                      "stdout": (info.get(role, {}) or {}).get("stdout", "")[:2000],
+                      "stderr": (info.get(role, {}) or {}).get("stderr", "")[:600],
                       "reward": breakdowns[role].total,
+                      "environment": breakdowns[role].environment,
+                      "intrinsic_scaled": breakdowns[role].intrinsic_scaled,
+                      "shaping": breakdowns[role].shaping,
+                      "forfeited": breakdowns[role].forfeited,
                       "components": breakdowns[role].components}
                for role, a in acts.items()}})
 

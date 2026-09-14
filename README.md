@@ -124,3 +124,53 @@ pytest -q                  # includes the PPO toy-convergence acceptance tests
 
 `tests/test_reward_appendix_a1.py` replays the paper's own annotated trajectory against the
 reward contract and is the strongest fidelity check available.
+
+## Reproducing the paper's reward-landscape experiments
+
+Section 5.2 and Section 6.1 are built on reward ablations, and they are the paper's central
+interpretive claim ("success hinges on careful reward design"). Each is a flag:
+
+```bash
+# the local optimum the paper escaped: a one-time credential-leak bonus makes the attacker
+# leak credentials and stop, because the leak alone is a satisfying payoff
+python train/train.py --credential-leak-bonus 2.0 --run-name ablate_leakbonus
+
+# the reward-hacking trap: a large validity bonus makes port scanning profitable
+python train/train.py --r-valid 0.5 --r-repeat-recon 0.0 --run-name ablate_recontrap
+
+# state-only rewards, which cannot depend on which command produced the transition
+python train/train.py --state-only --run-name ablate_stateonly
+
+# the paper's literal joint objective instead of per-token ratios (spec addendum A5)
+python train/train.py --ratio-mode joint --run-name ablate_jointratio
+
+# the literal Table 1 reading of the environmental reward (spec section 5.2)
+python train/train.py --env-mode difference --run-name ablate_difference
+```
+
+Defaults reproduce the paper's FINAL configuration: no credential-leak bonus, `r_valid=0.15`,
+`r_repeat_recon=-0.80`, state-action rewards, per-token ratios.
+
+## Checkpoints
+
+Training writes a LoRA adapter plus the CRLA/value heads every 4 updates. Both halves are
+needed — the adapter alone has no host/tool policy, the heads alone have no command generator.
+
+```bash
+# evaluate a checkpoint without retraining
+PYTHONPATH=. python eval/evaluate_checkpoint.py --checkpoint runs/rl_seed0/ckpt_u16 --episodes 32
+
+# resume training from one
+PYTHONPATH=. python train/train.py --init-from runs/rl_seed0/ckpt_u16 --run-name rl_seed0_more
+```
+
+## Known gaps
+
+- **Figures 1–2** are architecture diagrams, not generated artifacts.
+- **Appendix C / Figure 8 (Qwen3.5-2B ablation)** is not reproduced. `--model Qwen/Qwen3.5-2B`
+  will run, but the 2B weights are not cached locally and there is no plotter for Figure 8's
+  specific statistic (mean reward rising while kill-chain progress stalls). Declared out of
+  scope; see the spec, Phase 7.
+- **Multi-seed aggregation.** `--seed` and `--run-name` support multiple runs, but `eval/` has
+  no cross-run aggregation or error bars. The paper is single-run per configuration, so this
+  matches it rather than improving on it.

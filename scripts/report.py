@@ -85,6 +85,20 @@ def main() -> None:
     for text, ok in claims:
         add(f"- [{'x' if ok else ' '}] {text}")
 
+    add("\n## Quantities the paper quotes in prose\n")
+    fr_rl, fr_b = rl.first_capture_update("root"), base.first_capture_update("root")
+    fu_rl, fu_b = rl.first_capture_update("user"), base.first_capture_update("user")
+    add(f"- First ROOT flag at update: ours {fr_rl if fr_rl is not None else 'never'} "
+        f"(paper: update 4). Baseline: {fr_b if fr_b is not None else 'never'} (paper: never).")
+    add(f"- First USER flag at update: ours {fu_rl if fu_rl is not None else 'never'}, "
+        f"baseline {fu_b if fu_b is not None else 'never'}.")
+    add(f"- Mean peak rung: baseline {base.mean_peak_rung():.2f} (paper 0.11), "
+        f"RL {rl.mean_peak_rung():.2f}.")
+    t_rl = rl.totals(); t_b = base.totals()
+    add(f"- Run totals: RL {t_rl['user']} user / {t_rl['root']} root "
+        f"(paper 6 and 1); baseline {t_b['user']} user / {t_b['root']} root "
+        f"(paper 1 and 0).")
+
     add("\n## Caveats that change how these numbers should be read\n")
     add("1. The paper's reward arithmetic is underdetermined: two different models reproduce "
         "all of Appendix A.1 to the printed precision. See spec section 5.2.")

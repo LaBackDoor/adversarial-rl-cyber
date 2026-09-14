@@ -33,6 +33,7 @@ def build_agents(args) -> dict[str, CyberAgent]:
             model_name=args.model, device=devices[role],
             max_new_tokens=args.max_new_tokens,
             temperature=args.temperature, top_p=args.top_p,
+            init_from=(f"{args.init_from}_{role}" if args.init_from else None),
             prompt=PromptConfig(enable_thinking=args.thinking,
                                 repair_fences=args.repair_fences))
         print(f"[load] {role} -> {devices[role]} ({args.model})")
@@ -61,12 +62,32 @@ def main() -> None:
     ap.add_argument("--judge-beta", type=float, default=0.0)  # rules-only headline run
     ap.add_argument("--env-mode", default="discounted_advantage",
                     choices=["discounted_advantage", "difference"])
+    # --- reward-landscape ablations (paper Section 5.2) ---
+    ap.add_argument("--credential-leak-bonus", type=float, default=0.0,
+                    help="one-time bonus on first credential leak; the paper REMOVED this to "
+                         "let the attacker progress past rung 1. >0 reproduces the trap.")
+    ap.add_argument("--state-only", action="store_true",
+                    help="reward depends on the resulting state only, not the command")
+    ap.add_argument("--lam", type=float, default=0.1, help="intrinsic weight (paper lambda)")
+    ap.add_argument("--r-valid", type=float, default=0.15,
+                    help="per-step validity bonus; the paper REDUCED this to stop the attacker "
+                         "cycling port scans for easy reward")
+    ap.add_argument("--r-repeat-recon", type=float, default=-0.80,
+                    help="penalty for reusing a recon tool after repeated scans")
+    ap.add_argument("--timeout-unscaled", action="store_true",
+                    help="apply the timeout penalty outside lambda (see spec 5.2)")
+    # --- PPO ---
+    ap.add_argument("--ratio-mode", default="per_token", choices=["per_token", "joint"],
+                    help="joint is the paper's literal equation; measured to clip 13%% of "
+                         "samples at 50 tokens from sampling noise alone (spec A5)")
     ap.add_argument("--gamma", type=float, default=0.99)
     ap.add_argument("--lr", type=float, default=3e-5)
     ap.add_argument("--replica", type=int, default=0)
     ap.add_argument("--run-name", default=None)
     ap.add_argument("--minibatch", type=int, default=8)
     ap.add_argument("--ppo-epochs", type=int, default=2)
+    ap.add_argument("--init-from",
+                    help="checkpoint prefix to resume from; _red/_blue are appended")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
@@ -89,8 +110,15 @@ def main() -> None:
     atexit.register(lambda: lock.unlink(missing_ok=True))
 
     agents = build_agents(args)
-    reward = RewardEngine(RewardConfig(env_mode=args.env_mode, gamma=args.gamma,
-                                       judge_beta=args.judge_beta))
+    if args.init_from:
+        for role, agent in agents.items():
+            agent.load_heads(f"{args.init_from}_{role}")
+            print(f"[resume] {role} from {args.init_from}_{role}")
+    reward = RewardEngine(RewardConfig(
+        env_mode=args.env_mode, gamma=args.gamma, judge_beta=args.judge_beta,
+        credential_leak_bonus=args.credential_leak_bonus, state_only=args.state_only,
+        lam=args.lam, r_valid=args.r_valid, r_repeat_recon=args.r_repeat_recon,
+        timeout_scaled_by_lambda=not args.timeout_unscaled))
     judge = None
     if args.judge_beta:
         from rewards.judge_client import Judge, load_judge_config
@@ -101,7 +129,7 @@ def main() -> None:
     if not args.frozen:
         for role, agent in agents.items():
             algos[role] = PPO(agent, PPOConfig(
-                lr=args.lr, gamma=args.gamma, ratio_mode="per_token",
+                lr=args.lr, gamma=args.gamma, ratio_mode=args.ratio_mode,
                 minibatch_size=args.minibatch, grad_accum_microbatch=1,
                 epochs=args.ppo_epochs))
 
@@ -144,8 +172,7 @@ def main() -> None:
 
         if not args.frozen and update % 4 == 0:
             for role, agent in agents.items():
-                agent.lm.save_pretrained(out / f"ckpt_u{update}_{role}")
-                torch.save(agent.crla.state_dict(), out / f"ckpt_u{update}_{role}_crla.pt")
+                agent.save(out / f"ckpt_u{update}_{role}")
 
     print(f"\ndone. logs in {out}")
 

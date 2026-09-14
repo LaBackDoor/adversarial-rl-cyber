@@ -155,6 +155,27 @@ class RunLog:
 
     # ---------------------------------------------------------------- Figures
 
+    def first_capture_update(self, kind: str = "root",
+                             advancing_only: bool = True) -> int | None:
+        """The update at which the first capture of `kind` occurred.
+
+        The paper quotes "first root at update 4"; it is derivable from the episode log but was
+        not reported anywhere.
+        """
+        best: int | None = None
+        for e in self.episodes:
+            for c in e.captures:
+                if c.kind != kind or (advancing_only and not c.advanced_rung):
+                    continue
+                best = e.update if best is None else min(best, e.update)
+        return best
+
+    def mean_peak_rung(self) -> float:
+        """The paper's Figure 4 baseline line ("mean rung 0.11")."""
+        if not self.episodes:
+            return 0.0
+        return sum(e.peak_rung for e in self.episodes) / len(self.episodes)
+
     def by_update(self) -> dict[int, list[EpisodeMetrics]]:
         out: dict[int, list[EpisodeMetrics]] = defaultdict(list)
         for e in self.episodes:

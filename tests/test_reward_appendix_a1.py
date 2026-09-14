@@ -139,3 +139,45 @@ def test_components_are_logged_unrounded():
               "advantage_before", "advantage_after", "max_rung", "components"):
         assert k in d
     assert d["components"]["valid"] == 0.15 and d["components"]["clean_exit"] == 0.10
+
+
+def test_credential_leak_bonus_is_one_time_and_off_by_default():
+    """Section 5.2: the bonus created a local optimum where the attacker leaked and stopped.
+
+    Reproducing that trap requires the bonus to exist and to be payable exactly once; the
+    paper's FINAL configuration has it removed, which is our default.
+    """
+    assert RewardConfig().credential_leak_bonus == 0.0, "final config has no leak bonus"
+
+    cfg = RewardConfig(credential_leak_bonus=2.0, lam=0.0, invalid_forfeit=False)
+    eng = RewardEngine(cfg); eng.reset()
+    act = lambda c: AgentAction(command=c, valid=True, exit_code=0)
+
+    first = eng.step(RangeState(evidence_rung=1), red=act("dump creds"))["red"]
+    again = eng.step(RangeState(evidence_rung=1), red=act("dump creds again"))["red"]
+
+    assert first.components.get("credential_leak_bonus") == 2.0
+    assert "credential_leak_bonus" not in again.components, "bonus must pay only once"
+    assert first.total > again.total + 1.5
+
+
+def test_state_only_mode_drops_the_command_dependent_term():
+    """The paper experiments with state-only AND state-action rewards; only the latter can
+    depend on which command produced the transition."""
+    state = RangeState(evidence_rung=1)
+    good = AgentAction(command="ok", valid=True, exit_code=0)
+    bad = AgentAction(command="!!", valid=False)
+
+    sa = RewardEngine(RewardConfig(state_only=False))
+    sa.reset()
+    r_good = sa.step(state, red=good)["red"].total
+    sa.reset()
+    r_bad = sa.step(state, red=bad)["red"].total
+    assert r_good != r_bad, "state-action reward must distinguish the commands"
+
+    so = RewardEngine(RewardConfig(state_only=True))
+    so.reset()
+    s_good = so.step(state, red=good)["red"].total
+    so.reset()
+    s_bad = so.step(state, red=bad)["red"].total
+    assert s_good == pytest.approx(s_bad), "state-only reward must not depend on the command"

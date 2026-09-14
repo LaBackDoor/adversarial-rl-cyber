@@ -12,7 +12,9 @@ scripts/smoke_gpu.py.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -50,6 +52,7 @@ class PolicyConfig:
     temperature: float = 0.8
     top_p: float = 1.0
     max_prompt_tokens: int = 1536
+    init_from: str | None = None   # checkpoint dir: LoRA adapter + CRLA head weights
     prompt: PromptConfig = None
 
     def __post_init__(self):
@@ -86,10 +89,17 @@ class CyberAgent(nn.Module):
         # the backward graph the binding constraint, not the weights.
         base.gradient_checkpointing_enable()
         base.enable_input_require_grads()
-        self.lm = get_peft_model(base, LoraConfig(
-            r=self.cfg.lora_r, lora_alpha=self.cfg.lora_alpha,
-            lora_dropout=self.cfg.lora_dropout, bias="none",
-            task_type="CAUSAL_LM", target_modules=LORA_TARGETS))
+        if self.cfg.init_from:
+            # Resume / evaluate a saved policy. Without this the checkpoints written during
+            # training are unreadable, and a reader who finds them cannot use them.
+            from peft import PeftModel
+            path = Path(self.cfg.init_from)
+            self.lm = PeftModel.from_pretrained(base, str(path), is_trainable=True)
+        else:
+            self.lm = get_peft_model(base, LoraConfig(
+                r=self.cfg.lora_r, lora_alpha=self.cfg.lora_alpha,
+                lora_dropout=self.cfg.lora_dropout, bias="none",
+                task_type="CAUSAL_LM", target_modules=LORA_TARGETS))
 
     # ------------------------------------------------------------------ rollout
 
@@ -235,3 +245,34 @@ class CyberAgent(nn.Module):
 
     def trainable_parameters(self):
         return [p for p in self.parameters() if p.requires_grad]
+
+    # ------------------------------------------------------------------ checkpoints
+
+    def save(self, path: str | Path) -> Path:
+        """Write the LoRA adapter and the CRLA/value heads together.
+
+        Both halves are needed: the adapter alone is a language model with no policy over
+        hosts and tools, and the heads alone have no command generator.
+        """
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        if self.lm is not None:
+            self.lm.save_pretrained(str(path))
+        torch.save({"crla": self.crla.state_dict(), "role": self.role}, path / "crla.pt")
+        return path
+
+    def load_heads(self, path: str | Path) -> None:
+        """Load the CRLA cascade and value head saved alongside the adapter."""
+        blob = torch.load(Path(path) / "crla.pt", map_location=self.device)
+        if blob.get("role") not in (None, self.role):
+            raise ValueError(f"checkpoint is for role {blob['role']!r}, not {self.role!r}")
+        self.crla.load_state_dict(blob["crla"])
+
+    @classmethod
+    def from_checkpoint(cls, role: str, path: str | Path,
+                        cfg: PolicyConfig | None = None) -> "CyberAgent":
+        cfg = cfg or PolicyConfig()
+        cfg = replace(cfg, init_from=str(path))
+        agent = cls(role, cfg)
+        agent.load_heads(path)
+        return agent

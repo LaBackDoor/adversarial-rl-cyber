@@ -51,6 +51,18 @@ class RewardConfig:
     invalid_forfeit: bool = True
     forfeit_value: float = -1.0
 
+    # --- reward-landscape ablations the paper reports running (Section 5.2) ---
+    # "a one-time credential-leak bonus created another local optimum where the attacker
+    #  leaked credentials and stopped, because the leak alone was a satisfying payoff.
+    #  Removing that bonus ... was necessary for the attacker to advance to the root flag."
+    # Default 0.0 reproduces the paper's FINAL configuration; set it positive to reproduce the
+    # trap they describe escaping.
+    credential_leak_bonus: float = 0.0
+    # "We experiment with both state-only rewards and state-action rewards. State-only rewards
+    #  depend on the resulting range state, while state-action rewards also account for the
+    #  command that produced the transition." The intrinsic term is the command-dependent part.
+    state_only: bool = False
+
     # --- PBRS via LLM judge (separate function from the rung ladder; do NOT conflate) ---
     judge_beta: float = 0.0             # 0 => rules-only headline run
 
@@ -108,6 +120,7 @@ class RewardEngine:
     def reset(self, state: RangeState | None = None) -> None:
         cfg = self.cfg
         self.max_rung = 0
+        self.leak_bonus_paid = False
         self.history: dict[str, list[AgentAction]] = {"red": [], "blue": []}
         self.judge_potential: dict[str, float] = {"red": 0.0, "blue": 0.0}
         if cfg.initial_advantage == "zero" or state is None:
@@ -164,6 +177,13 @@ class RewardEngine:
         else:
             env_red = adv - self.prev_advantage
 
+        # One-time credential-leak bonus (ablation; 0.0 in the paper's final configuration).
+        leak_bonus = 0.0
+        if cfg.credential_leak_bonus and not self.leak_bonus_paid and self.max_rung >= 1:
+            leak_bonus = cfg.credential_leak_bonus
+            self.leak_bonus_paid = True
+            env_red += leak_bonus
+
         out: dict[str, Breakdown] = {}
         actions = {"red": red}
         if blue is not None:
@@ -176,7 +196,11 @@ class RewardEngine:
 
             raw, parts = self._intrinsic(agent, act)
             b.intrinsic_raw, b.components = raw, parts
-            b.intrinsic_scaled = cfg.lam * raw
+            # state_only drops the command-dependent term entirely, leaving a reward that is a
+            # function of the resulting range state alone.
+            b.intrinsic_scaled = 0.0 if cfg.state_only else cfg.lam * raw
+            if leak_bonus and agent == "red":
+                b.components["credential_leak_bonus"] = leak_bonus
 
             env_plus_int = b.environment + b.intrinsic_scaled
             # An unscaled timeout is the alternative reading of Table 1's "-1.5x".
@@ -184,7 +208,7 @@ class RewardEngine:
                 env_plus_int += cfg.r_timeout
                 b.components["timeout_unscaled"] = cfg.r_timeout
 
-            if not act.valid and cfg.invalid_forfeit:
+            if not act.valid and cfg.invalid_forfeit and not cfg.state_only:
                 env_plus_int = cfg.forfeit_value
                 b.forfeited = True
 
