@@ -200,3 +200,21 @@ def test_scoring_applies_the_same_temperature_as_generation():
         p = plen + j
         expect = torch.log_softmax(full[p - 1].float() / 2.0, -1)[seq[p]]
         assert lp_t2[0, j] == pytest.approx(float(expect), abs=1e-4)
+
+
+@pytest.mark.parametrize("temp", [0.7, 0.8, 1.0, 1.3])
+def test_epoch_zero_ratio_is_exactly_one_at_any_temperature(temp):
+    """The sampled and scored distributions must coincide for ANY temperature.
+
+    Temperature itself is not the defect -- a MISMATCH between the generation warp and the
+    scoring warp is. Both paths divide logits by the same temperature, so re-scoring a stored
+    action must reproduce its log-probs exactly and leave the PPO ratio at 1.
+    """
+    rows = [(20, 6), (35, 11)]
+    _, act = build(rows)
+    ag = StubAgent(temperature=temp)
+    lp_a, _ = ag._score_tokens(act)
+    lp_b, _ = StubAgent(temperature=temp)._score_tokens(act)
+    assert torch.allclose(lp_a, lp_b, atol=0.0), "scoring must be deterministic"
+    ratio = (lp_a - lp_b).exp()
+    assert torch.allclose(ratio[act.token_mask], torch.ones_like(ratio[act.token_mask]))

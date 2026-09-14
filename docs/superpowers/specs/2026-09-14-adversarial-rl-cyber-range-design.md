@@ -547,9 +547,18 @@ Two further defects were found by reading the same code independently:
   every padded row the wrong positional encoding. `act()` was unaffected (single unpadded row),
   so only batched training was wrong.
 
-Note on sampling: the paper states no sampling parameters. `temperature=1.0` is not a
-preference but a correctness requirement given defect 1 -- it is the only setting at which the
-sampled and scored distributions coincide without reproducing nucleus truncation in the scorer.
+Note on sampling: the paper states no sampling parameters. The correctness requirement from
+defect 1 is that the sampled and scored distributions COINCIDE, not that temperature be 1.0 --
+a first fix set temperature to 1.0, which was an over-correction. `_score_tokens` applies the
+same temperature divisor that `generate()` does, verified on real weights to leave
+`max|logp(evaluate) - logp(act)| = 0.000e+00` and the epoch-0 ratio at exactly `1.000000` for
+temperature 0.8 and 1.0 alike. Nucleus truncation is genuinely different: it cannot be
+reproduced in the scorer, so `top_p` is pinned to 1.0 and any other value raises.
+
+`temperature=0.8` is therefore used, because temperature 1.0 measurably degrades command
+quality on a 248320-token vocabulary -- and command quality is precisely what the headline
+metric measures. Measured at temperature 1.0, frozen: red clean-execution 14-21%, blue 29-43%,
+against the paper's 53%/51%.
 
 ### Process note
 

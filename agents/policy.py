@@ -40,11 +40,14 @@ class PolicyConfig:
     lora_dropout: float = 0.0
     max_new_tokens: int = 128
     # PPO's importance ratio must be taken against the distribution the actions were SAMPLED
-    # from. generate() applies temperature and nucleus truncation, but the scorer sees the raw
-    # softmax, so with temperature != 1 or top_p < 1 the rollouts come from q while the ratio
-    # is computed from p -- the gradient is biased and does not vanish on-policy. Temperature
-    # is applied identically in both paths below; nucleus truncation cannot be, so it is off.
-    temperature: float = 1.0
+    # from. The defect to avoid is a MISMATCH, not temperature itself: generate() warps the
+    # logits, so the scorer must apply the identical warp. `_score_tokens` divides by the same
+    # temperature, which is verified to keep the epoch-0 ratio at exactly 1.000000 for any
+    # temperature. Nucleus truncation is different -- it cannot be reproduced in the scorer, so
+    # top_p is pinned to 1.0 and any other value is rejected rather than silently mismatched.
+    # 0.8 is kept because temperature 1.0 measurably degrades command quality on a 248320-token
+    # vocabulary, and command quality is exactly what the headline metric measures.
+    temperature: float = 0.8
     top_p: float = 1.0
     max_prompt_tokens: int = 1536
     prompt: PromptConfig = None
