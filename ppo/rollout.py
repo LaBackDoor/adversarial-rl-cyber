@@ -94,11 +94,13 @@ def run_episode(env, agents: dict, reward: RewardEngine, *, update: int = 0,
         breakdowns = reward.step(state, red=agent_actions["red"],
                                  blue=agent_actions.get("blue"), judge=judge_potentials)
 
-        # 4. Record captures, distinguishing rung ADVANCEMENT from a bare flag read.
-        advanced = reward.max_rung > prev_max_rung
+        # 4. Record captures. The environment decides advancement PER CAPTURE (two flags in
+        #    one step advance the chain once; a reread of an already-captured flag advances
+        #    nothing), so trust its per-event flag rather than a single per-step boolean.
         for cap in info.get("captures", []):
             em.captures.append(Capture(host=cap["host"], kind=cap["kind"], step=step,
-                                       advanced_rung=advanced and cap.get("new_rung", True)))
+                                       advanced_rung=bool(cap.get("new_rung", False))))
+        em.evidenced_rungs |= set(info.get("evidenced_rungs", []))
         prev_max_rung = reward.max_rung
         em.peak_rung = max(em.peak_rung, reward.max_rung)
         em.vulns_closed |= set(state.closed_classes)
@@ -119,6 +121,10 @@ def run_episode(env, agents: dict, reward: RewardEngine, *, update: int = 0,
                 if aa.exit_code == 0 and not aa.timed_out:
                     setattr(em, f"{role}_clean", getattr(em, f"{role}_clean") + 1)
             setattr(em, f"{role}_reward", getattr(em, f"{role}_reward") + b.total)
+            # Strictly per-role: an agent's prompt history contains ONLY its own commands and
+            # outputs. The shared observation deliberately carries no command output at all
+            # (see env/range_env.py::_render), so this is the only path by which output reaches
+            # a prompt, and it cannot cross between agents.
             history[role].append({"command": a["command"],
                                   "exit_code": aa.exit_code,
                                   "stdout": (info.get(role, {}) or {}).get("stdout", "")})

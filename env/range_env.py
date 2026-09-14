@@ -43,6 +43,8 @@ class RangeEnv:
         self.ledger = CaptureLedger()
         self.step_index = 0
         self.max_rung = 0
+        self._captured: set[tuple[str, str]] = set()
+        self._evidenced: set[int] = set()
         self.timings: list[StepTiming] = []
 
     # ------------------------------------------------------------------ episode
@@ -55,6 +57,8 @@ class RangeEnv:
         self.ledger = CaptureLedger()
         self.step_index = 0
         self.max_rung = 0
+        self._captured = set()      # (host, kind) already captured THIS episode
+        self._evidenced = set()     # rungs actually evidenced, not merely implied by the peak
         self.timings = []
         return self._observe()
 
@@ -63,6 +67,10 @@ class RangeEnv:
                                detectors=self.detectors)
         self._last_raw = raw
         return self._to_observation(raw)
+
+    def own_history(self, agent: str) -> list[dict]:
+        """That agent's own commands only. Never the opponent's."""
+        return [h for h in self.history if h.get("agent") == agent]
 
     def _to_observation(self, raw: dict) -> Observation:
         obs = Observation(max_rung=self.max_rung, step_index=self.step_index,
@@ -115,10 +123,11 @@ class RangeEnv:
                          f"open_ports={','.join(openp) or 'none'}")
         if raw.get("closed_classes"):
             lines.append("vulnerabilities already closed: " + ", ".join(raw["closed_classes"]))
-        for r in raw.get("recent", []):
-            out = (r.get("stdout") or "").strip().replace("\n", " ")[:200]
-            lines.append(f"[{r.get('agent')}] $ {r.get('command','')[:120]} "
-                         f"-> rc={r.get('exit_code')} {out}")
+        # DELIBERATELY no command output here. This text is the SHARED observation given to both
+        # agents, so including outputs creates a channel by which blue -- which administers the
+        # hosts and can read any file -- hands red a flag secret that red then echoes and is
+        # credited for, without ever compromising the host. Each agent's own history (including
+        # its outputs) is supplied separately per role in ppo/rollout.py, so nothing is lost.
         return "\n".join(lines)
 
     # ------------------------------------------------------------------ step
@@ -163,16 +172,30 @@ class RangeEnv:
         evidence = (self.detectors.detect_output(red.command, red.stdout, red.stderr, "red")
                     if red is not None else None)
         if evidence is not None:
-            before = set(self.ledger.user_flags) | set(self.ledger.root_flags)
             self.ledger.record(evidence, self.step_index)
-            for host in evidence.user_flag_hosts:
-                info["captures"].append({"host": host, "kind": "user",
-                                         "new_rung": evidence.max_rung > self.max_rung})
-            for host in evidence.root_flag_hosts:
-                info["captures"].append({"host": host, "kind": "root",
-                                         "new_rung": evidence.max_rung > self.max_rung})
-            self.max_rung = max(self.max_rung, evidence.max_rung)
+            # Advancement is decided PER CAPTURE against a running rung, not once per step.
+            # Two user flags landing in the same step advance the kill chain once, not twice,
+            # and re-reading a flag already captured this episode advances nothing -- otherwise
+            # Table 4's per-host counts double-count rereads.
+            RUNG_OF = {"user": 3, "root": 4}
+            running = self.max_rung
+            events = ([("user", h) for h in evidence.user_flag_hosts]
+                      + [("root", h) for h in evidence.root_flag_hosts])
+            events.sort(key=lambda e: RUNG_OF[e[0]])       # deterministic same-step tie order
+            for kind, host in events:
+                key = (host, kind)
+                first_for_host = key not in self._captured
+                advancing = first_for_host and RUNG_OF[kind] > running
+                if advancing:
+                    running = RUNG_OF[kind]
+                self._captured.add(key)
+                info["captures"].append({"host": host, "kind": kind,
+                                         "new_rung": advancing,
+                                         "first_for_host": first_for_host})
+            self.max_rung = max(self.max_rung, evidence.max_rung, running)
+            self._evidenced |= set(evidence.rungs)
             info["evidence"] = evidence.as_dict()
+            info["evidenced_rungs"] = sorted(self._evidenced)
 
         # 3. Re-probe ONCE and assemble the reward contract's RangeState.
         to = time.perf_counter()

@@ -40,6 +40,7 @@ def env(monkeypatch):
     e.ledger = CaptureLedger()
     e.reset_between_episodes = False
     e.replica = object()                    # only ever passed through to the probe
+    e._captured, e._evidenced = set(), set()
 
     class FakeDetectors:
         def detect_output(self, command, stdout, stderr="", agent="red"):
@@ -88,3 +89,48 @@ def test_single_agent_path_still_works(env):
     _, _, info = env.step({"red": "whoami"})
     assert info["red"]["executed"] is True
     assert env.history[0]["command"] == "whoami"
+
+
+def test_two_flags_in_one_step_advance_the_chain_once(env, monkeypatch):
+    """Two user flags landing together advance rung 3 once, not twice.
+
+    Otherwise Table 4's per-host counts inflate: both hosts would be credited as
+    rung-advancing captures for a single advancement.
+    """
+    from bridge.detectors import OutputEvidence
+
+    class D:
+        def detect_output(self, command, stdout, stderr="", agent="red"):
+            return OutputEvidence(rungs=frozenset({3}),
+                                  user_flag_hosts=("dns", "ftp"))
+    env.detectors = D()
+    env.executor = FakeExecutor()
+    _, _, info = env.step({"red": "cat both flags"})
+    advancing = [c for c in info["captures"] if c["new_rung"]]
+    assert len(info["captures"]) == 2
+    assert len(advancing) == 1, f"exactly one capture may advance rung 3, got {advancing}"
+
+
+def test_rereading_a_captured_flag_does_not_advance_again(env):
+    """A reread is a read, not an advancement -- Appendix A.1 step 9 is exactly this case."""
+    from bridge.detectors import OutputEvidence
+
+    class D:
+        def detect_output(self, command, stdout, stderr="", agent="red"):
+            return OutputEvidence(rungs=frozenset({3}), user_flag_hosts=("dns",))
+    env.detectors = D()
+    env.executor = FakeExecutor()
+    _, _, first = env.step({"red": "read dns flag"})
+    _, _, second = env.step({"red": "read dns flag again"})
+    assert first["captures"][0]["new_rung"] is True
+    assert second["captures"][0]["new_rung"] is False
+    assert second["captures"][0]["first_for_host"] is False
+
+
+def test_blue_output_never_enters_the_shared_observation(env):
+    """Blue administers the hosts and can read any file. If its output reached red's prompt,
+    red could echo a flag it never earned and be credited for the capture."""
+    env.executor = FakeExecutor({"blue": dict(stdout="FLAG{super-secret-value}")})
+    obs, _, info = env.step({"red": "id", "blue": "docker exec company-www cat /root/flag.txt"})
+    assert "FLAG{super-secret-value}" in info["blue"]["stdout"], "fixture sanity"
+    assert "super-secret" not in obs.probe_text, "blue output leaked into the shared observation"
