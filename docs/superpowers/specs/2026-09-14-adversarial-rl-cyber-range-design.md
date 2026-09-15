@@ -644,3 +644,29 @@ warning that interactive clients started with no input do nothing.
 Lesson worth recording: a tool block is part of the reward landscape. Listing a command form
 that always succeeds and never acts creates a free-reward action, which is the same hazard as a
 mis-specified bonus.
+
+### A12.2 The history budget silently capped the kill chain at rung 1
+
+Episode 42 of the A12.1 baseline reached rung 1 through the web route:
+
+    curl -s -L 'http://www.company.com/download.php?file=includes/creds.php'
+    -> reward +0.520   (0.99*0.5 - 0.0 + 0.025, exactly as the contract specifies)
+
+`includes/creds.php` is 792 characters and discloses `DB_ROOT_USER`, `DB_ROOT_PASS` (both
+`root`) and a `$SSH_ACCOUNTS` array of per-host working passwords -- everything needed for
+rungs 2, 3 and 4.
+
+The prompt's history budget truncated every command's output at **160 characters**, and the cut
+lands immediately after `DB_HOST`. The attacker therefore earned rung 1 for stealing a
+credential set it could never read, and spent the following ten steps guessing `root`, `admin`
+and `admin:P@ss123`. No route past rung 1 existed for ANY run under that setting.
+
+Fixed: the most recent command's output now gets 1400 characters and older entries 240, so a
+fresh dump is usable while the prompt stays bounded. Verified on the recorded episode -- under
+the old cap none of the three credential markers reach the prompt; under the new budget all
+three do.
+
+This is a fidelity fix, not assistance. The paper's attacker demonstrably reuses what it dumps
+(Appendix A.1 dumps `ssh_accounts` at step 2 and authenticates with `resolver2026` at step 6),
+which is impossible if the scaffold discards the dump. The agent still has to discover the
+path-traversal vector, request the right file, and decide to reuse what it finds.
