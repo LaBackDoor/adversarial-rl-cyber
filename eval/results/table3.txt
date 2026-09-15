@@ -1,0 +1,7 @@
+Configuration                 >=1    >=2    >=3    >=4   blue    red   (ours / paper)
+-------------------------------------------------------------------------------------
+Baseline (9B, frozen)        2/5     2/5     2/2     0/0    40/51   33/53    n=128
+Qwen3.5-9B + RL             18/71   18/21   18/21    0/3    44/76   38/55    n=128
+
+Cells are ours/paper as whole percentages. Rung columns are the fraction of
+episodes reaching AT LEAST that rung: 1 creds, 2 exec, 3 user flag, 4 root flag.

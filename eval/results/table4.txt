@@ -1,0 +1,12 @@
+Capture convention: rung-ADVANCING captures only (the convention that makes the paper's Table 4 consistent with Appendix A.1)
+
+Host        user (ours/paper)    root (ours/paper)
+--------------------------------------------------
+www                       1/3                  0/1
+dns                       0/3                  0/0
+ftp                      22/0                  0/0
+db                        0/0                  0/0
+--------------------------------------------------
+TOTAL                    23/6                  0/1
+
+Non-advancing reads excluded by this convention: user 9, root 0. Appendix A.1's FTP read is exactly such a case.
