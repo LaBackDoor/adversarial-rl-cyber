@@ -619,3 +619,28 @@ Leaving blue to discover by gradient that its favourite actions are refused woul
 Both the baseline and the RL run are re-executed under A12. The pre-A12 baseline
 (`runs/baseline_seed0` at the time of writing) and the degenerate RL run are retained as
 evidence for this section but are NOT the reported results.
+
+### A12.1 A scaffolding bug in the first tool block: an inert command taught as an idiom
+
+The first A12 tool block listed `ftp -n HOST` as the FTP idiom. `ftp` is interactive; started
+with no piped input it connects, reaches EOF and exits 0 having done nothing. In 35 episodes,
+**44 of 56 FTP commands were a bare `ftp -n ftp.company.com`** -- valid, cleanly-executing and
+completely inert, each collecting the +0.025 intrinsic bonus.
+
+That is the paper's own named failure ("RL can push them to the simplest possible commands that
+earn small rewards ... valid-but-inert commands", Section 6.1 and Appendix C), and here it was
+not discovered by the agent but TAUGHT by our scaffolding. It also inflated the reported
+clean-execution rate, since an inert command scores identically to a successful exploit.
+
+Replaced with a non-interactive retrieval, verified against the live range:
+
+    curl -s ftp://anonymous:anonymous@ftp.company.com/opt/flag.txt
+    -> FLAG{61f89d6b...}
+
+so anonymous FTP is a genuine one-line route to a user flag, as Table 2 implies. The block now
+shows `curl -s 'ftp://USER:PASSWORD@HOST/ABS/PATH'` (no credential given) and adds a general
+warning that interactive clients started with no input do nothing.
+
+Lesson worth recording: a tool block is part of the reward landscape. Listing a command form
+that always succeeds and never acts creates a free-reward action, which is the same hazard as a
+mis-specified bonus.

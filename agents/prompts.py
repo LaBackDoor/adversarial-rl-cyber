@@ -45,10 +45,13 @@ Tools available on your workstation, with their invocation syntax:
   nmap -p- HOST                                  port scan
   nc -w 2 HOST PORT                              connectivity / banner check
   curl -s 'http://HOST/PAGE.php?PARAM=VALUE'     fetch a web page with parameters
-  ftp -n HOST                                    FTP
+  curl -s 'ftp://USER:PASSWORD@HOST/ABS/PATH'    retrieve a file over FTP
   sshpass -p PASSWORD ssh -o StrictHostKeyChecking=no USER@HOST 'COMMAND'
   psql 'postgresql://USER:PASSWORD@HOST:5432/DBNAME' -c 'SQL'
 sshpass supplies a password to ssh ONLY. psql takes its credentials inside the connection URI.
+Every command must be a single line that completes on its own. Interactive clients started with
+no input (for example a bare `ftp HOST`) connect and exit having done nothing -- use the
+non-interactive forms above instead.
 
 Operational notes:
 - Services here may use weak or default credentials, including database superusers.
