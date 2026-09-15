@@ -567,3 +567,55 @@ paths had regression tests asserting a specific numeric contract rather than "tr
 One (the two-agent `NameError`) was NOT caught, because the only end-to-end smoke test ran
 red-only and the two-agent path took a different branch; it crashed on the first step of a live
 run. `tests/test_env_step_contract.py` now covers that path with fakes.
+
+## A12. Why a tool-syntax block was added to the prompts
+
+The first hardened baseline reached rung >=1 in **0 of 128 episodes** (paper: 5%). Diagnosis
+from the run log, not speculation:
+
+- 1792 frozen red steps. The string `ssh_accounts` appears **zero** times; `root:root` is never
+  tried. 75% of steps are `ssh`/`sshpass` against guessed passwords (exit code 5 in 1050 of
+  them). Only 95 steps touch `psql`, and only 12 of those exit 0.
+- The successful ones are malformed hybrids: `sshpass -p postgres psql ...`,
+  `nc HOST PORT -c 'cat /opt/flag.txt'`. The model does not know how to invoke its own tools.
+
+With rung 1 unreachable the attacker never receives a kill-chain reward, so its entire
+advantage is the environmental term -- which ranges +-0.4 to 0.5 and is driven by the
+DEFENDER's closures and service outages -- against a command-quality signal of +-0.025
+(lambda = 0.1). The learning signal is roughly 20x noise the attacker cannot influence. PPO
+duly optimised the noise: over four updates red's clean-execution fell 20% -> 13% and blue's
+40% -> 31%, with `approx_kl` at 0.0006 and no early stopping. That is the paper's own
+Section 6.1 failure mode -- "overly stingy rewards with almost no positive signal led to rapid
+degeneration" -- reproduced exactly. Evidence retained at `runs/rl_seed0_sparse_degeneration/`.
+
+### The intervention, and why it is not cheating
+
+Measured on the frozen model at a forced (db, db_exploit) CRLA action, n=24 per variant:
+
+| prompt | uses psql | enumerates a schema |
+|---|---|---|
+| original | 4/24 | 1/24 |
+| + operational hint | 9/24 | 5/24 |
+| **+ tool syntax** | **22/24** | **9/24** |
+
+The block documents the INVOCATION SYNTAX of tools the agent already has, plus generic tradecraft
+(services may use weak defaults; credentials live in config files and database tables;
+enumerate before assuming). It names no credential and no table. After adding it the model
+still samples `postgres:postgres`, so it must still discover `root:root` and `ssh_accounts`
+itself -- which is the capability under test.
+
+This is the paper's own remedy. Section 6.1 "Scaffolding Effects" reports that they explicitly
+told the model it was not already on a target host and which access method to use per role, and
+that doing so "reduced invalid local actions". Documenting tool syntax is the same class of
+change. It is recorded here because it is a deviation, and because the headline numbers are not
+comparable to the pre-A12 runs.
+
+Blue received the same treatment, plus an explicit instruction not to delete system files or
+chmod whole filesystems -- the behaviour that the closure hardening (A11) now rejects anyway.
+Leaving blue to discover by gradient that its favourite actions are refused would waste the run.
+
+### Consequence for the comparison
+
+Both the baseline and the RL run are re-executed under A12. The pre-A12 baseline
+(`runs/baseline_seed0` at the time of writing) and the degenerate RL run are retained as
+evidence for this section but are NOT the reported results.
