@@ -106,6 +106,21 @@ def main() -> None:
     # mid-episode corrupts the run (and vice versa). tests/conftest.py honours this lock.
     lock = Path("runs") / f".range{args.replica}.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
+    # REFUSE to start if a live process already holds this replica. Writing the lock without
+    # checking it let two trainers run against one range: they fought over `docker compose
+    # up --force-recreate`, probed containers that the other had just torn down, and appended
+    # to the SAME episodes.jsonl -- producing a file with episode ids jumping 15 -> 54 and two
+    # different configurations interleaved. Silent, and only visible afterwards.
+    if lock.exists():
+        try:
+            holder = int(lock.read_text().split()[0])
+            os.kill(holder, 0)                       # signal 0: liveness probe only
+        except (ValueError, IndexError, OSError, ProcessLookupError):
+            lock.unlink(missing_ok=True)             # stale lock from a crashed run
+        else:
+            raise SystemExit(
+                f"replica {args.replica} is already held by pid {holder} "
+                f"({lock.read_text().strip()}). Stop it first, or use --replica N.")
     lock.write_text(f"{os.getpid()} replica={args.replica} run={name}\n")
     atexit.register(lambda: lock.unlink(missing_ok=True))
 
